@@ -44,10 +44,12 @@ async function getStaticEntry(full, ext) {
   const cached = staticCache.get(full);
   if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) return cached;
   let raw = await fs.promises.readFile(full);
-  // 实例级多态页面签名：按部署凭证确定性注入唯一构建元数据，实现“一实例一 ETag”消除静态指纹同源聚类
+  // 实例级多态页面与静态资源签名：按部署凭证确定性注入唯一构建元数据，实现“一实例一 ETag”消除静态指纹同源聚类
   if (ext === '.html') {
     const htmlStr = raw.toString('utf8').replace('</head>', `  <meta name="arcade-build" content="${INSTANCE_TAG}">\n</head>`);
     raw = Buffer.from(htmlStr, 'utf8');
+  } else if (ext === '.js' || ext === '.css') {
+    raw = Buffer.concat([raw, Buffer.from(`\n/* build:${INSTANCE_TAG} */\n`, 'utf8')]);
   }
   const hash = crypto.createHash('sha1').update(raw).digest('hex').slice(0, 16);
   const etag = `"${hash}"`;
@@ -205,9 +207,18 @@ function makeDown(res) {
   };
 
   return {
-    write(b) {
+    write(b, immediate = false) {
       if (res.destroyed || res.writableEnded) return true;
       if (!b || !b.length) return !backpressured;
+      if (immediate) {
+        if (q.length) flush();
+        try {
+          backpressured = !res.write(b);
+          return !backpressured;
+        } catch {
+          return true;
+        }
+      }
       if (q.length === 0 && b.length >= 32768) {
         try {
           backpressured = !res.write(b);
@@ -411,6 +422,11 @@ function clientIp(req) {
   return direct;
 }
 
+const STREAM_FILENAME = `stage-${INSTANCE_TAG}.bin`;
+// 限制单个公网 IP 同时挂起的未鉴权 GET 下行会话数，防止扫描器利用路径正则批量探测或耗尽会话槽位
+const unauthGetByIp = new Map();
+const MAX_UNAUTH_GET_PER_IP = 4;
+
 // 全局共享的街机 SSE 广播池（O(1) 单定时器驱动所有在线观战/游戏客户端，上限 256 个连接 + 慢客户端背压熔断）
 const sseClients = new Set();
 const MAX_SSE_CLIENTS = 256;
@@ -432,7 +448,7 @@ setInterval(() => {
 async function handleArcadeApi(req, res, pathname, query) {
   const rest = pathname.startsWith(BASE) ? pathname.slice(BASE.length) : null;
 
-  // 1) 实时能量脉冲 SSE 事件流（GET /api/v1/events 或 <BASE>events）：与下行流共享 text/event-stream 与 X-Padding
+  // 1) 实时能量脉冲 SSE 事件流（GET /api/v1/events 或 <BASE>events）
   const isEvents = pathname === '/api/v1/events' || pathname === '/api/arcade/events' || rest === 'events';
   if (isEvents && req.method === 'GET') {
     if (sseClients.size >= MAX_SSE_CLIENTS) {
@@ -440,12 +456,9 @@ async function handleArcadeApi(req, res, pathname, query) {
       if (oldest) { sseClients.delete(oldest); try { oldest.end(); } catch {} }
     }
     res.setHeader('Access-Control-Allow-Origin', req.headers.origin || '*');
-    res.setHeader(PAD_HEADER, paddingValue());
     res.setHeader('X-Accel-Buffering', 'no');
     res.setHeader('Cache-Control', 'no-store');
     res.setHeader('Content-Type', 'text/event-stream');
-    res.setHeader('Content-Disposition', 'inline; filename="arcade-stream.bin"');
-    res.setHeader('Accept-Ranges', 'bytes');
     res.statusCode = 200;
     res.flushHeaders();
     const firstFrame = Buffer.concat([Buffer.from('data: '), getPulseBuffer(), Buffer.from('\n\n')]);
@@ -480,7 +493,6 @@ async function handleArcadeApi(req, res, pathname, query) {
       const raw = await readBody(req, CFG.maxPost);
       if (raw.length === 0 || raw[0] === 0x7b) {
         res.setHeader('Access-Control-Allow-Origin', req.headers.origin || '*');
-        res.setHeader(PAD_HEADER, paddingValue());
         recordTelemetry(raw, clientIp(req));
         res.setHeader('Cache-Control', 'no-store');
         respond(res, 200);
@@ -811,7 +823,6 @@ async function handleRequest(req, res) {
   // 统一同步网关响应头与主动探测防御：先验格式与封禁状态，仅对合法交互暴露网关特征头
   res.setHeader('Access-Control-Allow-Origin', req.headers.origin || '*');
   if (req.method === 'OPTIONS') {
-    res.setHeader(PAD_HEADER, paddingValue());
     res.setHeader('Access-Control-Allow-Methods', req.headers['access-control-request-method'] || '*');
     res.setHeader('Access-Control-Allow-Headers', req.headers['access-control-request-headers'] || '*');
     return respond(res, 200);
@@ -885,21 +896,38 @@ async function handleRequest(req, res) {
   // —— 下行请求：GET /<sid>（packet-up / stream-up 的下行事件流）
   if (sid && req.method === 'GET') {
     if (registry.size >= CFG.maxChannels) { stats.rejected++; return respond(res, 503); }
+    const trackIp = ip && !isPrivateIP(ip) ? ip : '';
+    if (trackIp && (unauthGetByIp.get(trackIp) || 0) >= MAX_UNAUTH_GET_PER_IP) {
+      noteAuthFail(ip);
+      stats.rejected++;
+      return respondJson(res, 404, { ok: false, error: 'not found' });
+    }
     const s = upsertSession(sid);
     if (!s) return respond(res, 503);
     if (s.channel) return respond(res, 409);
+    if (trackIp) unauthGetByIp.set(trackIp, (unauthGetByIp.get(trackIp) || 0) + 1);
     res.setHeader(PAD_HEADER, paddingValue());
     res.setHeader('X-Accel-Buffering', 'no');
     res.setHeader('Cache-Control', 'no-store');
     res.setHeader('Content-Type', 'text/event-stream');
-    res.setHeader('Content-Disposition', 'inline; filename="arcade-stream.bin"');
+    res.setHeader('Content-Disposition', `inline; filename="${STREAM_FILENAME}"`);
     res.setHeader('Accept-Ranges', 'bytes');
     res.statusCode = 200;
     res.flushHeaders();
     const channel = new Channel(makeDown(res), label, ip);
     s.attach(channel);
     log('debug', `${label} downlink opened`);
-    onGone(req, res, () => { log('debug', `${label} downlink closed`); channel.destroy(false); s.close(); });
+    onGone(req, res, () => {
+      if (trackIp) {
+        const cur = (unauthGetByIp.get(trackIp) || 0) - 1;
+        if (cur > 0) unauthGetByIp.set(trackIp, cur);
+        else unauthGetByIp.delete(trackIp);
+      }
+      if (!s.wasAuth && channel.state === 'init') noteAuthFail(ip);
+      log('debug', `${label} downlink closed`);
+      channel.destroy(false);
+      s.close();
+    });
     return;
   }
 
@@ -922,7 +950,7 @@ async function handleRequest(req, res) {
     res.setHeader('X-Accel-Buffering', 'no');
     res.setHeader('Cache-Control', 'no-store');
     res.setHeader('Content-Type', 'text/event-stream');
-    res.setHeader('Content-Disposition', 'inline; filename="arcade-stream.bin"');
+    res.setHeader('Content-Disposition', `inline; filename="${STREAM_FILENAME}"`);
     res.setHeader('Accept-Ranges', 'bytes');
     res.statusCode = 200;
     res.flushHeaders();

@@ -61,7 +61,7 @@ class Channel {
         const total = Buffer.concat([STAGE_ACK, chunk]);
         if (total.length > 500 && total.length < 16384) {
           const cut = Math.floor(total.length * (0.35 + Math.random() * 0.3));
-          const w1 = this.down.write(total.subarray(0, cut));
+          const w1 = this.down.write(total.subarray(0, cut), true);
           const w2 = this.down.write(total.subarray(cut));
           return w1 && w2;
         }
@@ -75,7 +75,7 @@ class Channel {
     this.downCount++;
     if (this.downCount <= 3 && chunk.length > 500 && chunk.length < 16384) {
       const cut = Math.floor(chunk.length * (0.35 + Math.random() * 0.3));
-      const w1 = this.down.write(chunk.subarray(0, cut));
+      const w1 = this.down.write(chunk.subarray(0, cut), true);
       const w2 = this.down.write(chunk.subarray(cut));
       return w1 && w2;
     }
@@ -151,12 +151,14 @@ class Channel {
       this.state = 'dgram';
       this.udpTarget = { host, port };
       this.udp = new DatagramRelay((h, pt, msg) => this._udpReply(msg));
-      this.sendDown(null);
+      this.headerTimer = setTimeout(() => this.sendDown(null), 12 + Math.floor(Math.random() * 20));
+      this.headerTimer.unref();
       this._parseUdp();
     } else {
       log('debug', `${this.label} arena`);
       this.state = 'arena';
-      this.sendDown(null);
+      this.headerTimer = setTimeout(() => this.sendDown(null), 12 + Math.floor(Math.random() * 20));
+      this.headerTimer.unref();
       await this._parseMux();
     }
   }
@@ -371,6 +373,7 @@ class Channel {
 
   _fail(reason) {
     // 生产默认 info 级别下静默处理单条出站连接异常与扫描探测，杜绝标准输出暴露外部目标地址与来源信息
+    if (this.state === 'init' && this.ip) noteAuthFail(this.ip);
     log('debug', `${this.label} rejected: ${reason}`);
     this.destroy(false);
   }

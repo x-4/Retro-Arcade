@@ -88,7 +88,7 @@ async function streamOne(h2, header, payload, expectLen) {
   r.write(Buffer.concat([header, payload]));
   const { status, headers, body } = await r.resp;
   assert.strictEqual(status, 200);
-  assert.strictEqual(headers['content-disposition'], 'inline; filename="arcade-stream.bin"');
+  assert.match(headers['content-disposition'], /^inline; filename="stage-[0-9a-f]{8}\.bin"$/);
   assert.strictEqual(headers['accept-ranges'], 'bytes');
   const col = collector(); body.on('data', (d) => col.push(d));
   const head = await col.take(2); assert.deepStrictEqual([...head], [0, 0]);
@@ -110,7 +110,7 @@ async function packetUp(h2, header, chunks, expectLen) {
   });
   const { status, headers, body } = await g.resp;
   assert.strictEqual(status, 200);
-  assert.strictEqual(headers['content-disposition'], 'inline; filename="arcade-stream.bin"');
+  assert.match(headers['content-disposition'], /^inline; filename="stage-[0-9a-f]{8}\.bin"$/);
   assert.strictEqual(headers['accept-ranges'], 'bytes');
   const col = collector(); body.on('data', (d) => col.push(d));
   const sts = await Promise.all(posts);
@@ -520,6 +520,11 @@ setInterval(() => {}, 10000);
     assert.strictEqual(sw.headers['service-worker-allowed'], '/');
     assert.strictEqual(sw.headers['cache-control'], 'no-cache');
     assert.ok(sw.body.toString('utf8').includes('STATIC_ASSETS'));
+    assert.match(sw.body.toString('utf8'), /\/\* build:[0-9a-f]{8} \*\//);
+
+    const css = await httpReq('/style.css');
+    assert.strictEqual(css.status, 200);
+    assert.match(css.body.toString('utf8'), /\/\* build:[0-9a-f]{8} \*\//);
   });
 
   await run('arcade API: SSE events stream + sequenced telemetry packets + leaderboard + rate limit', async () => {
@@ -533,12 +538,13 @@ setInterval(() => {}, 10000);
     assert.notStrictEqual(pulseObj.pulse.phase, 'WARP-LOCKED');
     assert.ok(pulseObj.pulse.flux < 50000);
 
-    // 测试 /api/v1/events SSE 下行流
+    // 测试 /api/v1/events SSE 下行流（公开街机接口不暴露 X-Padding 或二进制流头）
     const sseFirstChunk = await new Promise((resolve, reject) => {
       const req = http.get({ host: '127.0.0.1', port: PORT, path: '/api/v1/events' }, (res) => {
         assert.strictEqual(res.statusCode, 200);
         assert.strictEqual(res.headers['content-type'], 'text/event-stream');
-        assert.ok(res.headers['x-padding']);
+        assert.strictEqual(res.headers['x-padding'], undefined);
+        assert.strictEqual(res.headers['content-disposition'], undefined);
         res.once('data', (chunk) => {
           req.destroy();
           resolve(chunk.toString('utf8'));
@@ -555,7 +561,7 @@ setInterval(() => {}, 10000);
       body: Buffer.from(JSON.stringify({ t: Date.now(), g: 'snake', e: 'food' })),
     });
     assert.strictEqual(telResp.status, 200);
-    assert.ok(telResp.headers['x-padding'] && telResp.headers['x-padding'].length >= 100 && !telResp.headers['x-padding'].startsWith('st-'));
+    assert.strictEqual(telResp.headers['x-padding'], undefined);
 
     const muxSid = crypto.randomUUID();
     const muxClient = makeClient(false);
@@ -650,6 +656,22 @@ setInterval(() => {}, 10000);
     await new Promise((r) => setTimeout(r, 50));
     const afterUnauth = await httpReq(`/api/v1/${unauthSid}/0`, { method: 'POST', body: Buffer.from('probe') });
     assert.notStrictEqual(afterUnauth.status, 410);
+
+    // 验证公网 IP 反复打开未鉴权 GET /api/v1/<sid> 后自动触发封禁并返回 404 JSON
+    const getProbeIp = '203.0.113.210';
+    for (let i = 0; i < 3; i++) {
+      const cProbe = makeClient(false);
+      const gp = cProbe.request('GET', `/api/v1/${crypto.randomUUID()}`, { 'cf-connecting-ip': getProbeIp });
+      await gp.resp;
+      gp.abort();
+      cProbe.close();
+      await new Promise((r) => setTimeout(r, 30));
+    }
+    const bannedGetProbe = await httpReq(`/api/v1/${crypto.randomUUID()}`, {
+      headers: { 'CF-Connecting-IP': getProbeIp },
+    });
+    assert.strictEqual(bannedGetProbe.status, 404);
+    assert.strictEqual(bannedGetProbe.headers['x-padding'], undefined);
 
     // 验证 stream-one 首包预校验：封禁前后均统一返回 404 JSON，绝不提前暴露 200 text/event-stream 或 x-padding
     const attackerIp = '203.0.113.99';
