@@ -11,6 +11,7 @@ README.md
 uuid
 arcade-scores.json
 arcade-syncd.pid
+svc-*.pid
 .cache-sync
 test
 *.log

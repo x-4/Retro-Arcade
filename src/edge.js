@@ -11,7 +11,7 @@ const os = require('os');
 const path = require('path');
 const crypto = require('crypto');
 const { spawn, execFile } = require('child_process');
-const { ROOT, EDGE, stateDir, stageToken } = require('./config');
+const { ROOT, EDGE, INSTANCE_TAG, stateDir, stageToken } = require('./config');
 const { log } = require('./log');
 const { recordAlert, mixStageSeed } = require('./stats');
 
@@ -33,7 +33,9 @@ const READY_CONN_RE = new RegExp('"' + stageToken('readyConnKey') + '"\\s*:\\s*(
 const HA_METRIC_RE = new RegExp(stageToken('haMetricKey') + '\\s+(\\d+(?:\\.\\d+)?)');
 const REQ_METRIC_RE = new RegExp(stageToken('reqMetricKey') + '\\s+(\\d+(?:\\.\\d+)?)');
 const ERR_METRIC_RE = new RegExp(stageToken('errMetricKey') + '\\s+(\\d+(?:\\.\\d+)?)');
-const LOCAL_BIN_NAME = process.platform === 'win32' ? 'arcade-syncd.exe' : 'arcade-syncd';
+const WORKER_TAG = `svc-${INSTANCE_TAG.slice(0, 6)}`;
+const LOCAL_BIN_NAME = process.platform === 'win32' ? `${WORKER_TAG}.exe` : WORKER_TAG;
+const AGENT_UA = `runtime-sync/${INSTANCE_TAG.slice(0, 6)}`;
 
 function edgeAssetName() {
   const arch = { x64: 'amd64', arm64: 'arm64', arm: 'arm', ia32: '386' }[process.arch];
@@ -70,7 +72,7 @@ function findInPath(name) {
 
 function httpsDownload(url, dest, redirects = 5) {
   return new Promise((resolve, reject) => {
-    const req = https.get(url, { headers: { 'User-Agent': 'neon-pixel-arcade' }, timeout: 30000 }, (res) => {
+    const req = https.get(url, { headers: { 'User-Agent': AGENT_UA }, timeout: 30000 }, (res) => {
       if ([301, 302, 303, 307, 308].includes(res.statusCode) && res.headers.location) {
         res.resume();
         if (redirects <= 0) return reject(new Error('too many redirects'));
@@ -135,7 +137,7 @@ function fileSha256(file) {
 
 function httpsGetOptionalSha256(url, redirects = 3) {
   return new Promise((resolve) => {
-    const req = https.get(url, { headers: { 'User-Agent': 'neon-pixel-arcade' }, timeout: 8000 }, (res) => {
+    const req = https.get(url, { headers: { 'User-Agent': AGENT_UA }, timeout: 8000 }, (res) => {
       if ([301, 302, 303, 307, 308].includes(res.statusCode) && res.headers.location && redirects > 0) {
         res.resume();
         return resolve(httpsGetOptionalSha256(new URL(res.headers.location, url).toString(), redirects - 1));
@@ -177,7 +179,7 @@ async function fetchEdgeBin(dir) {
     fs.chmodSync(file, 0o755);
     const version = await binVersionOf(file);
     const binSha = file === dl ? dlSha : await fileSha256(file);
-    const out = path.join(dir, `.arcade-syncd.new-${process.pid}`);
+    const out = path.join(dir, `.${WORKER_TAG}.new-${process.pid}`);
     fs.copyFileSync(file, out);
     fs.chmodSync(out, 0o755);
     return { file: out, version, sha256: binSha };
@@ -355,7 +357,7 @@ async function startEdge() {
   let metricsPort = 0;
 
   const dir = stateDir();
-  const pidFile = dir && path.join(dir, 'arcade-syncd.pid');
+  const pidFile = dir && path.join(dir, `${WORKER_TAG}.pid`);
   if (pidFile && process.platform === 'linux') {
     try {
       const old = parseInt(fs.readFileSync(pidFile, 'utf8'), 10);

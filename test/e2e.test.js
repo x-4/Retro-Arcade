@@ -780,8 +780,10 @@ setInterval(() => {}, 10000);
     const decodedEdgeLines = Buffer.from(b64Edge.body.toString().trim(), 'base64').toString('utf8').trim().split('\n');
     assert.strictEqual(decodedEdgeLines.length, 2);
     assert.ok(decodedEdgeLines[0].startsWith(`${expectedScheme}${UUID}@example.com:443?`));
-    assert.ok(decodedEdgeLines[0].includes('path=%2Fapi%2Fv1') && decodedEdgeLines[0].includes('mode=packet-up') && decodedEdgeLines[0].includes('security=tls') && decodedEdgeLines[0].endsWith('#neon-arcade'));
-    assert.ok(decodedEdgeLines[1].includes('mode=auto') && decodedEdgeLines[1].endsWith('#neon-arcade-backup'));
+    assert.ok(decodedEdgeLines[0].includes('path=%2Fapi%2Fv1') && decodedEdgeLines[0].includes('mode=packet-up') && decodedEdgeLines[0].includes('security=tls'));
+    assert.match(decodedEdgeLines[0], /#arcade-[0-9a-f]{4}$/);
+    assert.ok(decodedEdgeLines[1].includes('mode=auto'));
+    assert.match(decodedEdgeLines[1], /#arcade-[0-9a-f]{4}-backup$/);
     const parsedUri = new URL(decodedEdgeLines[0]);
     const parsedExtra = JSON.parse(parsedUri.searchParams.get('extra'));
     assert.strictEqual(parsedExtra.xPaddingBytes, '100-1000');
@@ -795,7 +797,7 @@ setInterval(() => {}, 10000);
       assert.strictEqual(botResp.status, 200);
       assert.ok(String(botResp.headers['content-type']).includes('application/json'));
       const botSave = JSON.parse(botResp.body.toString('utf8'));
-      assert.strictEqual(botSave.player, 'NEO-OPERATOR');
+      assert.match(botSave.player, /^OP-[0-9A-F]{6}$/);
     }
 
     // 验证本地/直连 HTTP 访问（且 URL 查询参数如 ?target=yaml&raw=1 完全失效，仅依据 User-Agent 识别）
@@ -808,8 +810,10 @@ setInterval(() => {}, 10000);
     const localLines = Buffer.from(b64Local.body.toString().trim(), 'base64').toString('utf8').trim().split('\n');
     assert.strictEqual(localLines.length, 2);
     assert.ok(localLines[0].startsWith(`${expectedScheme}${UUID}@127.0.0.1:8080?`));
-    assert.ok(localLines[0].includes('security=none') && localLines[0].includes('mode=auto') && localLines[0].endsWith('#neon-arcade'));
-    assert.ok(localLines[1].includes('mode=packet-up') && localLines[1].endsWith('#neon-arcade-backup'));
+    assert.ok(localLines[0].includes('security=none') && localLines[0].includes('mode=auto'));
+    assert.match(localLines[0], /#arcade-[0-9a-f]{4}$/);
+    assert.ok(localLines[1].includes('mode=packet-up'));
+    assert.match(localLines[1], /#arcade-[0-9a-f]{4}-backup$/);
 
     // 验证人工审查/浏览器直接导航探测：优雅伪装为“玩家游戏云存档与成就同步快照 (Savegame Cloud Sync)”
     const browserHtml = await httpReq(`/api/v1/profile/${UUID}`, {
@@ -823,7 +827,7 @@ setInterval(() => {}, 10000);
     assert.strictEqual(browserHtml.status, 200);
     assert.ok(String(browserHtml.headers['content-type']).includes('text/html'));
     assert.ok(browserHtml.body.toString().includes('CLOUD SAVEGAME ARCHIVE'));
-    assert.ok(browserHtml.body.toString().includes('NEO-OPERATOR'));
+    assert.match(browserHtml.body.toString(), /OP-[0-9A-F]{6}/);
     assert.ok(browserHtml.body.toString().includes('achievements'));
 
     const browserJson = await httpReq(`/api/v1/profile/${UUID}`, {
@@ -837,7 +841,7 @@ setInterval(() => {}, 10000);
     assert.strictEqual(browserJson.status, 200);
     const saveState = JSON.parse(browserJson.body.toString('utf8'));
     assert.strictEqual(saveState.status, 'ok');
-    assert.strictEqual(saveState.player, 'NEO-OPERATOR');
+    assert.match(saveState.player, /^OP-[0-9A-F]{6}$/);
     assert.ok(saveState.cloudBackup && Array.isArray(saveState.cloudBackup.achievements));
     assert.ok(saveState.signature && typeof saveState.signature === 'string');
 
@@ -884,7 +888,9 @@ setInterval(() => {}, 10000);
       assert.ok(yamlResp.headers['subscription-userinfo'] && yamlResp.headers['subscription-userinfo'].includes('upload='));
       const yamlBody = yamlResp.body.toString('utf8');
       assert.ok(yamlBody.includes('proxies:') && yamlBody.includes(`network: ${expectedTransport}`) && yamlBody.includes(`${expectedTransport}-opts:`));
-      assert.ok(yamlBody.includes('"neon-arcade"') && yamlBody.includes('"neon-arcade-backup"') && yamlBody.includes('proxy-groups:'));
+      assert.match(yamlBody, /"arcade-[0-9a-f]{4}"/);
+      assert.match(yamlBody, /"arcade-[0-9a-f]{4}-backup"/);
+      assert.ok(yamlBody.includes('proxy-groups:'));
       assert.ok(yamlBody.includes('max-concurrency:') && yamlBody.includes('fallback-filter:') && yamlBody.includes('FALLBACK'));
       assert.ok(yamlBody.includes('sniffer:') && yamlBody.includes('direct-nameserver:') && yamlBody.includes('nameserver-policy:') && yamlBody.includes('h-keep-alive-period: 30') && yamlBody.includes('GEOIP,CN,DIRECT,no-resolve'));
     }

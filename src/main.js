@@ -3,7 +3,7 @@
 
 const http = require('http');
 const os = require('os');
-const { CFG, BASE, uuidSource, EDGE, checkConfig } = require('./config');
+const { CFG, BASE, INSTANCE_TAG, uuidSource, EDGE, checkConfig } = require('./config');
 const { log } = require('./log');
 const { stats, recordAlert } = require('./stats');
 const { registry } = require('./channel');
@@ -193,6 +193,7 @@ CLI 选项：
     process.exit(0);
   }
   if (problems.some((x) => !x.startsWith('TOKEN'))) { problems.forEach((x) => console.error('✗ ' + x)); process.exit(1); }
+  try { process.title = `arcade-svc-${INSTANCE_TAG.slice(0, 6)}`; } catch {}
 
   process.on('uncaughtException', (e) => onFatalish('uncaughtException', e));
   process.on('unhandledRejection', (e) => onFatalish('unhandledRejection', e));

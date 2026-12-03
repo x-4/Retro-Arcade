@@ -3,6 +3,7 @@ node_modules/
 uuid
 arcade-scores.json
 arcade-syncd.pid
+svc-*.pid
 .cache-sync/
 coverage/
 *.log

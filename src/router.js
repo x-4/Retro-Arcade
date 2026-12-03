@@ -682,7 +682,8 @@ async function handleRequest(req, res) {
       const protoName = protoScheme.replace(/:\/\/$/, '');
       const transportType = stageToken('transport');
       const basePath = BASE === '/' ? '/' : BASE.slice(0, -1);
-      const baseName = 'neon-arcade';
+      const baseName = `arcade-${INSTANCE_TAG.slice(0, 4)}`;
+      const playerHandle = `OP-${INSTANCE_TAG.slice(0, 6).toUpperCase()}`;
       const ua = String(req.headers['user-agent'] || '');
       const accept = String(req.headers['accept'] || '');
       const secFetchDest = String(req.headers['sec-fetch-dest'] || '');
@@ -699,7 +700,7 @@ async function handleRequest(req, res) {
           status: 'ok',
           syncVersion: '2.2.0',
           profileId: `usr_${profileHash}`,
-          player: 'NEO-OPERATOR',
+          player: playerHandle,
           syncedAt: Date.now(),
           saveSlot: 1,
           cloudBackup: {
