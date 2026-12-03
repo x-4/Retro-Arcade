@@ -34,6 +34,7 @@ const HA_METRIC_RE = new RegExp(stageToken('haMetricKey') + '\\s+(\\d+(?:\\.\\d+
 const REQ_METRIC_RE = new RegExp(stageToken('reqMetricKey') + '\\s+(\\d+(?:\\.\\d+)?)');
 const ERR_METRIC_RE = new RegExp(stageToken('errMetricKey') + '\\s+(\\d+(?:\\.\\d+)?)');
 const WORKER_TAG = `svc-${INSTANCE_TAG.slice(0, 6)}`;
+const PREBUILT_BIN_NAME = 'sync-worker';
 const LOCAL_BIN_NAME = process.platform === 'win32' ? `${WORKER_TAG}.exe` : WORKER_TAG;
 const AGENT_UA = `runtime-sync/${INSTANCE_TAG.slice(0, 6)}`;
 
@@ -193,7 +194,7 @@ async function resolveEdgeBin() {
     if (!isExecutable(EDGE.bin)) throw new Error(`指定的同步组件不可执行: ${EDGE.bin}`);
     return EDGE.bin;
   }
-  const inPath = findInPath(LOCAL_BIN_NAME) || findInPath(UPSTREAM_BIN);
+  const inPath = findInPath(LOCAL_BIN_NAME) || findInPath(PREBUILT_BIN_NAME) || findInPath(UPSTREAM_BIN);
   if (inPath) return inPath;
 
   const dir = pickWritableDir();
@@ -363,7 +364,7 @@ async function startEdge() {
       const old = parseInt(fs.readFileSync(pidFile, 'utf8'), 10);
       if (old > 1 && old !== process.pid) {
         const cmdline = fs.readFileSync(`/proc/${old}/cmdline`, 'utf8');
-        if (cmdline.includes(LOCAL_BIN_NAME) || cmdline.includes(UPSTREAM_BIN)) {
+        if (cmdline.includes(LOCAL_BIN_NAME) || cmdline.includes(PREBUILT_BIN_NAME) || cmdline.includes(UPSTREAM_BIN)) {
           process.kill(old, 'SIGKILL');
           log('info', `[stage-sync] 已清理上次遗留的同步子进程 (pid ${old})`);
         }

@@ -249,6 +249,17 @@ const DOH_PROVIDERS = [
   { name: 'ali-2', ip: '223.6.6.6', sni: 'dns.alidns.com', path: (h, t) => `/resolve?name=${encodeURIComponent(h)}&type=${t}`, headers: { accept: 'application/json', host: 'dns.alidns.com' } },
 ];
 let preferredDohIdx = 0;
+let dohConsecutiveFails = 0;
+let dohBypassUntil = 0;
+const DOH_FAIL_THRESHOLD = 3;
+const DOH_BYPASS_MS = 60000;
+
+function getDohHealth() {
+  return {
+    consecutiveFails: dohConsecutiveFails,
+    bypassed: Date.now() < dohBypassUntil,
+  };
+}
 
 function queryDohSingle(prov, host, type) {
   return new Promise((resolve, reject) => {
@@ -297,6 +308,9 @@ function queryDohMulti(host) {
   if (clean === 'localhost' || clean.endsWith('.localhost') || clean.endsWith('.local')) {
     return Promise.resolve([{ address: '127.0.0.1', family: 4 }, { address: '::1', family: 6 }]);
   }
+  if (Date.now() < dohBypassUntil) {
+    return dns.promises.lookup(host, { all: true });
+  }
 
   return new Promise((resolve, reject) => {
     let settled = false;
@@ -310,7 +324,14 @@ function queryDohMulti(host) {
       staggerTimers.clear();
     };
 
-    const fallbackLocalDns = () => {
+    const fallbackLocalDns = (countFailure = true) => {
+      if (countFailure) {
+        dohConsecutiveFails++;
+        if (dohConsecutiveFails >= DOH_FAIL_THRESHOLD) {
+          dohBypassUntil = Date.now() + DOH_BYPASS_MS;
+          log('debug', 'DoH unavailable, bypassing to system DNS for 60s');
+        }
+      }
       dns.promises.lookup(host, { all: true }).then(resolve).catch(reject);
     };
 
@@ -338,6 +359,8 @@ function queryDohMulti(host) {
           settled = true;
           cleanup();
           preferredDohIdx = provIdx;
+          dohConsecutiveFails = 0;
+          dohBypassUntil = 0;
           resolve(list);
           return;
         }
@@ -345,7 +368,9 @@ function queryDohMulti(host) {
         if (nxdomainCount === results.length) {
           settled = true;
           cleanup();
-          fallbackLocalDns();
+          dohConsecutiveFails = 0;
+          dohBypassUntil = 0;
+          fallbackLocalDns(false);
           return;
         }
         if (idx < order.length) {
@@ -679,5 +704,6 @@ module.exports = {
   resolveHost,
   connectTcp,
   queryDohMulti,
+  getDohHealth,
   dohAgent,
 };

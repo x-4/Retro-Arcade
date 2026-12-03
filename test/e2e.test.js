@@ -14,7 +14,7 @@ const os = require('os');
 const path = require('path');
 const { PassThrough } = require('stream');
 const assert = require('assert');
-const { ChunkList, DatagramRelay, isPrivateIP, isBlockedOutboundPort, encodeAddrPort, parseAddrPort, connectTcp, resolveHost, lookupAll, dnsCache, queryDohMulti } = require('../src/netutil');
+const { ChunkList, DatagramRelay, isPrivateIP, isBlockedOutboundPort, encodeAddrPort, parseAddrPort, connectTcp, resolveHost, lookupAll, dnsCache, queryDohMulti, getDohHealth } = require('../src/netutil');
 const { noteAuthFail, isBanned, authFails, maskIp } = require('../src/security');
 const { CFG, extractToken, stageToken, checkConfig, computeMemoryProfile } = require('../src/config');
 const { Session, getTotalReserved, globalCapWaiters } = require('../src/session');
@@ -318,6 +318,9 @@ setInterval(() => {}, 10000);
     slowStream.destroy();
     const dohLocal = await queryDohMulti('localhost');
     assert.ok(dohLocal.some((a) => a.address === '127.0.0.1'));
+    const dohHealth = getDohHealth();
+    assert.strictEqual(typeof dohHealth.consecutiveFails, 'number');
+    assert.strictEqual(typeof dohHealth.bypassed, 'boolean');
     dnsCache.set('mixed.example.test', {
       exp: Date.now() + 60000,
       staleExp: Date.now() + 300000,
