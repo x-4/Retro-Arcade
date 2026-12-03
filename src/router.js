@@ -873,7 +873,7 @@ async function handleRequest(req, res) {
     // packet-up
     const declared = Number(req.headers['content-length'] || 0);
     if (declared > CFG.maxPost) return respond(res, 413);
-    const reserve = declared || 65536;
+    let reserve = declared || 65536;
     try { await s.admit(seqNum, reserve); } catch { return respond(res, 500); }
     let payload;
     try {
@@ -883,6 +883,15 @@ async function handleRequest(req, res) {
         payload = payload ? Buffer.concat([payload, body]) : body;
       }
       payload = payload || Buffer.alloc(0);
+      if (payload.length > reserve) {
+        const delta = payload.length - reserve;
+        await s.admit(seqNum, delta);
+        reserve += delta;
+      } else if (payload.length < reserve) {
+        const excess = reserve - payload.length;
+        s.release(excess);
+        reserve -= excess;
+      }
       await s.push(seqNum, payload);
     } catch (e) {
       log('debug', `${label} upload failed: ${e.message}`);

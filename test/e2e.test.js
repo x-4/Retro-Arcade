@@ -354,10 +354,14 @@ setInterval(() => {}, 10000);
     const compactProf = computeMemoryProfile(256);
     assert.strictEqual(compactProf.isCompact, true);
     assert.strictEqual(compactProf.h2MaxSessionMemory, 64);
+    assert.strictEqual(compactProf.maxMux, 64);
+    assert.strictEqual(compactProf.maxMuxQueueBytes, 128 * 1024);
     assert.ok(compactProf.maxRssMB <= 190 && compactProf.maxTotalBufferBytes <= 64 * 1024 * 1024);
     const stdProf = computeMemoryProfile(4096);
     assert.strictEqual(stdProf.isCompact, false);
     assert.strictEqual(stdProf.h2MaxSessionMemory, 256);
+    assert.strictEqual(stdProf.maxMux, 256);
+    assert.strictEqual(stdProf.maxMuxQueueBytes, 512 * 1024);
     assert.strictEqual(stdProf.maxRssMB, 768);
 
     // 验证 Base64URL 编码格式的扩展令牌兼容提取
@@ -465,6 +469,26 @@ setInterval(() => {}, 10000);
     } finally {
       CFG.preAuthBufferBytes = origPreAuth;
     }
+
+    // 验证无 Content-Length 的 h2c packet-up 分块上行能够正确修正并最终清零配额
+    const h2ChunkedSid = crypto.randomUUID();
+    const h2Client = makeClient(true);
+    const h2Down = h2Client.request('GET', `${PATHP}/${h2ChunkedSid}`);
+    const bigChunk = crypto.randomBytes(160 * 1024);
+    const h2P0 = h2Client.request('POST', `${PATHP}/${h2ChunkedSid}/0`);
+    const h2P1 = h2Client.request('POST', `${PATHP}/${h2ChunkedSid}/1`);
+    h2P1.end(bigChunk);
+    h2P0.end(frameHeader(1, '127.0.0.1', TP));
+    const { status: h2St, body: h2Body } = await h2Down.resp;
+    assert.strictEqual(h2St, 200);
+    const h2Col = collector(); h2Body.on('data', (d) => h2Col.push(d));
+    const h2Head = await h2Col.take(2); assert.deepStrictEqual([...h2Head], [0, 0]);
+    const h2Echo = await h2Col.take(bigChunk.length);
+    assert.ok(h2Echo.equals(bigChunk));
+    await Promise.all([h2P0.resp.then((x) => x.body.resume()), h2P1.resp.then((x) => x.body.resume())]);
+    h2Down.abort(); h2Client.close();
+    await new Promise((r) => setTimeout(r, 40));
+    assert.strictEqual(getTotalReserved(), 0);
 
     // 验证极端慢速链路下首包逐字节拆分的 h2c 协议嗅探准确性
     const splitH2Status = await new Promise((resolve, reject) => {
