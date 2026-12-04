@@ -814,6 +814,7 @@ setInterval(() => {}, 10000);
       headers: { Host: 'example.com', 'X-Forwarded-Proto': 'https', 'User-Agent': 'ArcadeClient/6.45' },
     });
     assert.strictEqual(b64Edge.status, 200);
+    assert.strictEqual(b64Edge.headers['x-padding'], undefined);
     assert.ok(String(b64Edge.headers['content-type']).includes('text/plain'));
     assert.ok(b64Edge.headers['subscription-userinfo'] && b64Edge.headers['subscription-userinfo'].includes('upload=') && b64Edge.headers['subscription-userinfo'].includes('total='));
     const decodedEdgeLines = Buffer.from(b64Edge.body.toString().trim(), 'base64').toString('utf8').trim().split('\n');
@@ -923,13 +924,14 @@ setInterval(() => {}, 10000);
         headers: { Host: 'game.example.com', 'User-Agent': ua },
       });
       assert.strictEqual(yamlResp.status, 200, `failed for UA ${ua}`);
+      assert.strictEqual(yamlResp.headers['x-padding'], undefined);
       assert.ok(String(yamlResp.headers['content-type']).includes('text/yaml'));
       assert.ok(yamlResp.headers['subscription-userinfo'] && yamlResp.headers['subscription-userinfo'].includes('upload='));
       const yamlBody = yamlResp.body.toString('utf8');
       assert.ok(yamlBody.includes('proxies:') && yamlBody.includes(`network: ${expectedTransport}`) && yamlBody.includes(`${expectedTransport}-opts:`));
       assert.match(yamlBody, /"arcade-[0-9a-f]{4}"/);
       assert.match(yamlBody, /"arcade-[0-9a-f]{4}-backup"/);
-      assert.ok(yamlBody.includes('proxy-groups:'));
+      assert.ok(yamlBody.includes('proxy-groups:') && yamlBody.includes('tun:') && yamlBody.includes('find-process-mode: off') && yamlBody.includes('prefer-h3: false') && yamlBody.includes('interval: 300'));
       assert.ok(yamlBody.includes('max-concurrency:') && yamlBody.includes('fallback-filter:') && yamlBody.includes('FALLBACK'));
       assert.ok(yamlBody.includes('sniffer:') && yamlBody.includes('direct-nameserver:') && yamlBody.includes('nameserver-policy:') && yamlBody.includes('h-keep-alive-period: 30') && yamlBody.includes('GEOIP,CN,DIRECT,no-resolve'));
     }

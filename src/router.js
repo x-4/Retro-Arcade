@@ -366,6 +366,16 @@ function respondJson(res, code, obj) {
   res.end(JSON.stringify(obj));
 }
 
+function sendProfileHeaders(res, contentType) {
+  const totalAllowance = 1024 * 1024 * 1024 * 1024;
+  const expireTs = Math.floor(Date.now() / 1000) + 365 * 86400;
+  const userinfo = `upload=${stats.up}; download=${stats.down}; total=${totalAllowance}; expire=${expireTs}`;
+  res.setHeader('Cache-Control', 'no-store');
+  res.setHeader('profile-update-interval', '24');
+  res.setHeader('subscription-userinfo', userinfo);
+  res.setHeader('Content-Type', contentType);
+}
+
 function matchUserPath(pathname, prefix) {
   let matched = null;
   for (const u of USERS) {
@@ -765,15 +775,7 @@ async function handleRequest(req, res) {
           stageToken('yamlBottom').replace(/__NAMES__/g, nameLines),
         ].join('\n');
 
-        const totalAllowance = 1024 * 1024 * 1024 * 1024;
-        const expireTs = Math.floor(Date.now() / 1000) + 365 * 86400;
-        const userinfo = `upload=${stats.up}; download=${stats.down}; total=${totalAllowance}; expire=${expireTs}`;
-
-        res.setHeader('Cache-Control', 'no-store');
-        res.setHeader(PAD_HEADER, paddingValue());
-        res.setHeader('profile-update-interval', '24');
-        res.setHeader('subscription-userinfo', userinfo);
-        res.setHeader('Content-Type', 'text/yaml; charset=utf-8');
+        sendProfileHeaders(res, 'text/yaml; charset=utf-8');
         return res.end(yamlText);
       }
 
@@ -798,14 +800,7 @@ async function handleRequest(req, res) {
         return `${protoScheme}${subUser.text}@${epHost}:${port}?${q.toString()}#${tag}`;
       });
       const payloadText = lines.join('\n') + '\n';
-      const totalAllowance = 1024 * 1024 * 1024 * 1024;
-      const expireTs = Math.floor(Date.now() / 1000) + 365 * 86400;
-      const userinfo = `upload=${stats.up}; download=${stats.down}; total=${totalAllowance}; expire=${expireTs}`;
-      res.setHeader('Cache-Control', 'no-store');
-      res.setHeader(PAD_HEADER, paddingValue());
-      res.setHeader('profile-update-interval', '24');
-      res.setHeader('subscription-userinfo', userinfo);
-      res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+      sendProfileHeaders(res, 'text/plain; charset=utf-8');
       return res.end(Buffer.from(payloadText, 'utf8').toString('base64'));
     }
   }
