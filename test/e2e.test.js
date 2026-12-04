@@ -20,7 +20,7 @@ const { CFG, extractToken, stageToken, checkConfig, computeMemoryProfile } = req
 const { Session, getTotalReserved, globalCapWaiters } = require('../src/session');
 const { fileSha256, redactTokenText } = require('../src/edge');
 const { Channel } = require('../src/channel');
-const { extractMeta, extractHeaderPayload, readBody, unauthGetByIp } = require('../src/router');
+const { extractMeta, extractHeaderPayload, readBody, unauthGetByIp, clientIp, SID_RE, hasClientPadding } = require('../src/router');
 
 const ENTRY = path.resolve(__dirname, '../index.js');
 const UUID = crypto.randomUUID();
@@ -396,6 +396,26 @@ setInterval(() => {}, 10000);
     assert.strictEqual(authFails.get(onceIp).n, 1);
     authFails.delete(onceIp);
     assert.ok(unauthGetByIp instanceof Map);
+
+    // 验证高熵 SID_RE 正则：放行标准 UUID 与十六进制/含数字会话 ID，拦截英文词典探测路径
+    assert.strictEqual(SID_RE.test(crypto.randomUUID()), true);
+    assert.strictEqual(SID_RE.test('abcdefabcdefabcd'), true);
+    assert.strictEqual(SID_RE.test('sess_2099_token_abcd'), true);
+    for (const dictWord of ['configurations', 'achievements', 'documentation', 'health_status', 'administrators']) {
+      assert.strictEqual(SID_RE.test(dictWord), false, `expected SID_RE to reject dictionary word ${dictWord}`);
+    }
+
+    // 验证 RFC 7239 右端非私网优先 X-Forwarded-For 提取（抵御客户端伪造左端 XFF 与 X-Real-IP）
+    const fakeReq = {
+      socket: { remoteAddress: '127.0.0.1' },
+      headers: {
+        'x-real-ip': '198.51.100.1',
+        'x-forwarded-for': '198.51.100.2, 203.0.113.55, 10.0.0.2',
+      },
+    };
+    assert.strictEqual(clientIp(fakeReq), '203.0.113.55');
+    assert.strictEqual(hasClientPadding({ headers: {} }), false);
+    assert.strictEqual(hasClientPadding({ headers: { referer: 'https://example.com/api/v1/?x_padding=XXXX' } }), true);
   });
 
   const big = crypto.randomBytes(300 * 1024);
@@ -757,22 +777,35 @@ setInterval(() => {}, 10000);
     const t0 = Date.now();
     const unk1 = await httpReq('/api/v1/docs');
     const unk2 = await httpReq('/api/v1/docs');
+    const unkDict1 = await httpReq('/api/v1/configurations');
+    const unkDict2 = await httpReq('/api/v1/achievements');
     assert.ok(Date.now() - t0 < 1000);
     assert.strictEqual(unk1.status, 404);
     assert.strictEqual(unk2.status, 404);
+    assert.strictEqual(unkDict1.status, 404);
+    assert.strictEqual(unkDict2.status, 404);
     assert.strictEqual(unk1.headers['x-padding'], undefined);
+    assert.strictEqual(unkDict1.headers['x-padding'], undefined);
     assert.ok(String(unk1.headers['content-type']).includes('application/json'));
+    assert.ok(String(unkDict1.headers['content-type']).includes('application/json'));
 
-    // 验证未完成鉴权的随机 UUID 探测会话关闭后不进入 410 墓碑池
+    // 验证未完成鉴权的随机 UUID 探测会话：裸 GET 不暴露 x-padding，带客户端填充特征时正常回写 x-padding，且关闭后不进入 410 墓碑池
     const unauthSid = crypto.randomUUID();
     const unauthProbe = makeClient(false);
     const gUnauth = unauthProbe.request('GET', `/api/v1/${unauthSid}`);
-    await gUnauth.resp;
+    const gUnauthRes = await gUnauth.resp;
+    assert.strictEqual(gUnauthRes.headers['x-padding'], undefined);
     gUnauth.abort();
+    const paddedSid = crypto.randomUUID();
+    const gPadded = unauthProbe.request('GET', `/api/v1/${paddedSid}`, { referer: 'https://example.com/api/v1/?x_padding=XXXXXXXXXXXX' });
+    const gPaddedRes = await gPadded.resp;
+    assert.ok(typeof gPaddedRes.headers['x-padding'] === 'string' && gPaddedRes.headers['x-padding'].length >= 100);
+    gPadded.abort();
     unauthProbe.close();
     await new Promise((r) => setTimeout(r, 50));
     const afterUnauth = await httpReq(`/api/v1/${unauthSid}/0`, { method: 'POST', body: Buffer.from('probe') });
-    assert.notStrictEqual(afterUnauth.status, 410);
+    assert.strictEqual(afterUnauth.status, 404);
+    assert.strictEqual(afterUnauth.headers['x-padding'], undefined);
 
     // 验证公网 IP 反复打开未鉴权 GET /api/v1/<sid> 后自动触发封禁并返回 404 JSON
     const getProbeIp = '203.0.113.210';
@@ -807,11 +840,13 @@ setInterval(() => {}, 10000);
       const cBad = makeClient(false);
       const gBad = cBad.request('GET', `/api/v1/${badSid}`, { 'cf-connecting-ip': exactCountIp });
       await gBad.resp;
-      await httpReq(`/api/v1/${badSid}`, {
+      const rUpBad = await httpReq(`/api/v1/${badSid}`, {
         method: 'POST',
         headers: { 'CF-Connecting-IP': exactCountIp },
         body: frameHeader(1, '127.0.0.1', TP, crypto.randomUUID()),
       });
+      assert.strictEqual(rUpBad.status, 404);
+      assert.strictEqual(rUpBad.headers['x-padding'], undefined);
       gBad.abort();
       cBad.close();
       await new Promise((r) => setTimeout(r, 30));
@@ -860,6 +895,28 @@ setInterval(() => {}, 10000);
       headers: { 'CF-Connecting-IP': scannerIp, 'User-Agent': 'ArcadeClient/6.45' },
     });
     assert.strictEqual(blockedValidProfile.status, 404);
+
+    // 验证伪造左端 X-Forwarded-For 与 X-Real-IP 无法绕过真实右端公网 IP 自动封禁
+    const realSpooferIp = '203.0.113.233';
+    for (let i = 0; i < 3; i++) {
+      const rSpoof = await httpReq(PATHP + '/', {
+        method: 'POST',
+        headers: {
+          'X-Real-IP': `198.51.100.${90 + i}`,
+          'X-Forwarded-For': `198.51.100.${10 + i}, ${realSpooferIp}`,
+        },
+        body: frameHeader(1, '127.0.0.1', TP, crypto.randomUUID()),
+      });
+      assert.strictEqual(rSpoof.status, 404);
+    }
+    const blockedSpoofer = await httpReq(`/api/v1/profile/${UUID}`, {
+      headers: {
+        'X-Real-IP': '198.51.100.250',
+        'X-Forwarded-For': `198.51.100.251, ${realSpooferIp}`,
+        'User-Agent': 'ArcadeClient/6.45',
+      },
+    });
+    assert.strictEqual(blockedSpoofer.status, 404);
   });
 
   await run('healthz + readyz + stats JSON + Prometheus metrics + 404', async () => {
@@ -957,16 +1014,22 @@ setInterval(() => {}, 10000);
     assert.strictEqual(parsedExtra.xPaddingBytes, '100-1000');
     assert.strictEqual(parsedExtra.scMaxEachPostBytes, 1000000);
 
-    // 验证社交预览机器人与测绘扫描器 UA 访问档案入口时自动返回云存档伪装，防止链接预览泄露配置
-    for (const botUa of ['TelegramBot (like TwitterBot)', 'Slackbot-LinkExpanding 1.0', 'Mozilla/5.0 (compatible; CensysInspect/1.1)']) {
+    // 验证社交预览机器人、命令行采集工具与空 UA 访问档案入口时均自动返回云存档伪装（除非显式携带 export=1）
+    for (const botUa of ['', 'curl/8.5.0', 'Go-http-client/2.0', 'TelegramBot (like TwitterBot)', 'Slackbot-LinkExpanding 1.0', 'Mozilla/5.0 (compatible; CensysInspect/1.1)']) {
       const botResp = await httpReq(`/api/v1/profile/${UUID}`, {
         headers: { Host: 'example.com', 'User-Agent': botUa },
       });
       assert.strictEqual(botResp.status, 200);
+      assert.strictEqual(botResp.headers['subscription-userinfo'], undefined);
       assert.ok(String(botResp.headers['content-type']).includes('application/json'));
       const botSave = JSON.parse(botResp.body.toString('utf8'));
       assert.match(botSave.player, /^OP-[0-9A-F]{6}$/);
     }
+    const curlExplicitExport = await httpReq(`/api/v1/profile/${UUID}?export=1`, {
+      headers: { Host: 'example.com', 'User-Agent': 'curl/8.5.0' },
+    });
+    assert.strictEqual(curlExplicitExport.status, 200);
+    assert.ok(String(curlExplicitExport.headers['content-type']).includes('text/plain'));
 
     // 验证本地/直连 HTTP 访问（且 URL 查询参数如 ?target=yaml&raw=1 完全失效，仅依据 User-Agent 识别）
     const b64Local = await httpReq(`/api/v1/profile/${UUID}?target=yaml&raw=1`, {
@@ -1025,8 +1088,16 @@ setInterval(() => {}, 10000);
     assert.ok(String(browserWithParam.headers['content-type']).includes('text/plain'));
     assert.ok(Buffer.from(browserWithParam.body.toString().trim(), 'base64').toString('utf8').includes(`${expectedScheme}${UUID}@example.com`));
 
-    const subBad = await httpReq('/api/v1/profile/00000000-0000-0000-0000-000000000000');
-    assert.strictEqual(subBad.status, 404);
+    for (const badAdminPath of [
+      '/api/v1/profile/00000000-0000-0000-0000-000000000000',
+      '/api/v1/console/00000000-0000-0000-0000-000000000000',
+      '/api/v1/metrics/00000000-0000-0000-0000-000000000000',
+    ]) {
+      const subBad = await httpReq(badAdminPath);
+      assert.strictEqual(subBad.status, 404);
+      assert.ok(String(subBad.headers['content-type']).includes('application/json'));
+      assert.deepStrictEqual(JSON.parse(subBad.body.toString('utf8')), { ok: false, error: 'not found' });
+    }
 
     const admOk = await httpReq(`/api/v1/console/${UUID}`);
     assert.strictEqual(admOk.status, 200);
@@ -1103,6 +1174,12 @@ setInterval(() => {}, 10000);
         );
       }
     }
+    const gitignoreText = fs.readFileSync(path.join(rootDir, '.gitignore'), 'utf8');
+    const dockerignoreText = fs.readFileSync(path.join(rootDir, '.dockerignore'), 'utf8');
+    const dockerfileText = fs.readFileSync(path.join(rootDir, 'Dockerfile'), 'utf8');
+    assert.ok(gitignoreText.includes('svc-*') && gitignoreText.includes('*.sha256'));
+    assert.ok(dockerignoreText.includes('svc-*') && dockerignoreText.includes('*.sha256'));
+    assert.strictEqual(dockerfileText.includes('org.opencontainers.image.source'), false);
   });
 
   await run('graceful SIGTERM & score flush on exit', async () => {

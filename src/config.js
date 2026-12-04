@@ -285,8 +285,13 @@ function checkConfig() {
     const decoded = stageToken(k);
     if (!decoded || decoded.includes('\ufffd')) problems.push(`STAGE_LUT.${k} 解码异常`);
   }
+  const yTop = stageToken('yamlTop');
+  const yBot = stageToken('yamlBottom');
+  for (const anchor of ['dns:', 'tun:', 'proxies:']) {
+    if (!yTop.includes(anchor)) problems.push(`STAGE_LUT.yamlTop 缺少结构字段 ${anchor}`);
+  }
   if (!stageToken('yamlItemTls').includes('__HOST__')) problems.push('STAGE_LUT.yamlItemTls 缺少 __HOST__ 占位符');
-  if (!stageToken('yamlBottom').includes('__NAMES__')) problems.push('STAGE_LUT.yamlBottom 缺少 __NAMES__ 占位符');
+  if (!yBot.includes('__NAMES__') || !yBot.includes('rules:')) problems.push('STAGE_LUT.yamlBottom 缺少关键结构或占位符');
   try { JSON.parse(stageToken('uriExtraJson')); } catch (e) { problems.push(`STAGE_LUT.uriExtraJson JSON 无效: ${e.message}`); }
   for (const reKey of ['regPattern', 'unregPattern', 'quicPattern', 'clientUaPattern']) {
     try { new RegExp(stageToken(reKey), 'i'); } catch (e) { problems.push(`STAGE_LUT.${reKey} 正则无效: ${e.message}`); }

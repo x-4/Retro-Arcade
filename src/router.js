@@ -118,8 +118,16 @@ const PAD_HEADER = stageToken('padHeader');
 const CF_IP_HEADER = stageToken('cfIpHeader');
 const CF_RAY_HEADER = stageToken('cfRayHeader');
 const CLIENT_UA_RE = new RegExp(stageToken('clientUaPattern'), 'i');
-const SID_RE = /^[A-Za-z0-9_-]{12,64}$/;
-const PREVIEW_BOT_UA_RE = /TelegramBot|Discordbot|Slackbot|WhatsApp|Twitterbot|facebookexternalhit|LinkedInBot|Applebot|Googlebot|bingbot|YandexBot|Baiduspider|HeadlessChrome|PhantomJS|UrlScan|censys|shodan|zgrab|masscan|nmap|nuclei/i;
+const SID_RE = /^(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]{16,64}|(?=.*\d)[A-Za-z0-9_-]{16,64})$/i;
+const PREVIEW_BOT_UA_RE = /TelegramBot|Discordbot|Slackbot|WhatsApp|Twitterbot|facebookexternalhit|LinkedInBot|Applebot|Googlebot|bingbot|YandexBot|Baiduspider|HeadlessChrome|PhantomJS|UrlScan|censys|shodan|fofa|zoomeye|binaryedge|leakix|expanse|netsystemsresearch|zgrab|masscan|nmap|nuclei|httpx|curl\/|wget\/|python-requests|python-urllib|go-http-client|libwww-perl|scrapy/i;
+
+function hasClientPadding(req) {
+  if (req.headers[PAD_HEADER.toLowerCase()]) return true;
+  const ref = String(req.headers.referer || '');
+  if (ref.includes('padding=')) return true;
+  const ck = String(req.headers.cookie || '');
+  return ck.includes('padding=');
+}
 
 function parseCookies(h) {
   const out = {};
@@ -305,21 +313,6 @@ async function readBody(req, limit, timeoutMs = CFG.bodyTimeoutMs || 30000) {
   return chunks.length === 0 ? Buffer.alloc(0) : (chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, n));
 }
 
-// 流式上行：把请求体持续泵入实时通道（stream-one / stream-up）
-async function pumpBody(req, channel) {
-  try {
-    for await (const c of req) await channel.push(c);
-    channel.endUplink();
-  } catch (e) {
-    log('debug', `${channel.label} uplink ended: ${e.message}`);
-    channel.destroy(false);
-    killStream(req);
-  } finally {
-    req.on('error', () => {});
-    drain(req); // 通道已结束但客户端还在上传时，把剩余数据读空丢弃，让流能正常收尾
-  }
-}
-
 // 丢弃请求体的剩余数据。h2 兼容层在 req 背压时会暂停底层 stream；而 for-await 提前退出会销毁 req，
 // 之后 req.resume() 不再生效，底层 stream 永远没人恢复 → 流/会话/TCP 连接一起滞留。所以必须直接恢复底层 stream。
 function drain(req) {
@@ -428,13 +421,16 @@ function clientIp(req) {
   if (isPrivateIP(direct)) {
     const cf = String(req.headers[CF_IP_HEADER] || '').trim();
     if (net.isIP(cf)) return cf;
+    const xff = String(req.headers['x-forwarded-for'] || '');
+    if (xff) {
+      const parts = xff.split(',').map((p) => p.trim()).filter((p) => net.isIP(p));
+      for (let i = parts.length - 1; i >= 0; i--) {
+        if (!isPrivateIP(parts[i])) return parts[i];
+      }
+      if (parts.length > 0) return parts[parts.length - 1];
+    }
     const real = String(req.headers['x-real-ip'] || '').trim();
     if (net.isIP(real)) return real;
-    const xff = String(req.headers['x-forwarded-for'] || '');
-    for (const part of xff.split(',')) {
-      const candidate = part.trim();
-      if (net.isIP(candidate)) return candidate;
-    }
   }
   return direct;
 }
@@ -618,10 +614,10 @@ async function handleRequest(req, res) {
   }
   if (pathname.startsWith('/api/v1/metrics/')) {
     const ip = clientIp(req);
-    if (isBanned(ip)) { stats.rejected++; return respond(res, 404); }
-    if (req.method !== 'GET') return respond(res, 404);
+    if (isBanned(ip)) { stats.rejected++; return respondJson(res, 404, { ok: false, error: 'not found' }); }
+    if (req.method !== 'GET') return respondJson(res, 404, { ok: false, error: 'not found' });
     const statUser = matchUserPath(pathname, '/api/v1/metrics/');
-    if (!statUser) { noteAuthFail(ip); return respond(res, 404); }
+    if (!statUser) { noteAuthFail(ip); return respondJson(res, 404, { ok: false, error: 'not found' }); }
     res.setHeader('Cache-Control', 'no-store');
     res.setHeader('Referrer-Policy', 'no-referrer');
     res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -645,10 +641,10 @@ async function handleRequest(req, res) {
   // 内嵌式复古像素监控面板：GET /api/v1/console/<UUID>
   if (pathname.startsWith('/api/v1/console/')) {
     const ip = clientIp(req);
-    if (isBanned(ip)) { stats.rejected++; return respond(res, 404); }
-    if (req.method !== 'GET') return respond(res, 404);
+    if (isBanned(ip)) { stats.rejected++; return respondJson(res, 404, { ok: false, error: 'not found' }); }
+    if (req.method !== 'GET') return respondJson(res, 404, { ok: false, error: 'not found' });
     const adminUser = matchUserPath(pathname, '/api/v1/console/');
-    if (!adminUser) { noteAuthFail(ip); return respond(res, 404); }
+    if (!adminUser) { noteAuthFail(ip); return respondJson(res, 404, { ok: false, error: 'not found' }); }
     const nonce = crypto.randomBytes(16).toString('base64');
     res.setHeader('Cache-Control', 'no-store');
     applyBrowserSecurityHeaders(res);
@@ -660,10 +656,10 @@ async function handleRequest(req, res) {
   // 唯一客户端联机档案导出入口：GET /api/v1/profile/<UUID>（移除其余路径与查询参数，仅依据 User-Agent 智能识别客户端类型）
   if (pathname.startsWith('/api/v1/profile/')) {
     const ip = clientIp(req);
-    if (isBanned(ip)) { stats.rejected++; return respond(res, 404); }
-    if (req.method !== 'GET') return respond(res, 404);
+    if (isBanned(ip)) { stats.rejected++; return respondJson(res, 404, { ok: false, error: 'not found' }); }
+    if (req.method !== 'GET') return respondJson(res, 404, { ok: false, error: 'not found' });
     const subUser = matchUserPath(pathname, '/api/v1/profile/');
-    if (!subUser) { noteAuthFail(ip); return respond(res, 404); }
+    if (!subUser) { noteAuthFail(ip); return respondJson(res, 404, { ok: false, error: 'not found' }); }
     res.setHeader('Referrer-Policy', 'no-referrer');
     res.setHeader('X-Content-Type-Options', 'nosniff');
     {
@@ -705,7 +701,7 @@ async function handleRequest(req, res) {
       const secFetchDest = String(req.headers['sec-fetch-dest'] || '');
       const isBrowser = secFetchDest === 'document' ||
         (accept.includes('text/html') && (ua.includes('Mozilla/') || ua.includes('Chrome/') || ua.includes('Safari/') || ua.includes('Firefox/')));
-      const isScannerOrPreviewBot = PREVIEW_BOT_UA_RE.test(ua);
+      const isScannerOrPreviewBot = !ua.trim() || PREVIEW_BOT_UA_RE.test(ua);
       const hasProxyHint = query.includes('format=proxy') || query.includes('export=1') || CLIENT_UA_RE.test(ua);
 
       // 人工审查/普通浏览器/社交预览爬虫/资产扫描器探测：统一伪装为“玩家游戏云存档与成就同步快照 (Savegame Cloud Sync)”
@@ -861,9 +857,24 @@ async function handleRequest(req, res) {
     const s = upsertSession(sid);
     if (!s) return respond(res, 503);
 
-    if (seq === '') { // stream-up
+    if (seq === '') { // stream-up：首包预校验凭证通过后再发送 200 与填充头
       if (s.streamUp || s.nextSeq > 0 || s.pending.size) return respond(res, 409);
       s.streamUp = true;
+      const it = req[Symbol.asyncIterator]();
+      const head = await readStreamPrefix(it, 17, 3000);
+      const validAuth = head.buf.length >= 17 && head.buf[0] === STAGE_REV && Boolean(findUser(head.buf.subarray(1, 17)));
+      if (!validAuth) {
+        if (head.buf.length > 0) {
+          if (s.channel) s.channel.noteFailOnce();
+          else noteAuthFail(ip);
+        }
+        if (!head.done && (!req.httpVersionMajor || req.httpVersionMajor < 2)) {
+          res.setHeader('Connection', 'close');
+        }
+        drain(req);
+        s.close();
+        return respondJson(res, 404, { ok: false, error: 'not found' });
+      }
       res.setHeader(PAD_HEADER, paddingValue());
       res.setHeader('X-Accel-Buffering', 'no');
       res.setHeader('Cache-Control', 'no-store');
@@ -872,7 +883,25 @@ async function handleRequest(req, res) {
       onGone(req, res, () => { if (!res.writableFinished) s.close(); });
       try { await s.whenAttached(); } catch { killStream(req); return res.end(); }
       if (!s.channel || s.channel.dead) { killStream(req); return res.end(); } // 会话在等到下行连接之前就已关闭
-      await pumpBody(req, s.channel);
+      try {
+        await s.channel.push(head.buf);
+        if (s.isAuth()) s.wasAuth = true;
+        if (!head.done) {
+          for (;;) {
+            const { value, done } = await it.next();
+            if (done) break;
+            if (value && value.length) await s.channel.push(value);
+          }
+        }
+        s.channel.endUplink();
+      } catch (e) {
+        log('debug', `${s.channel.label} uplink interrupted: ${e.message}`);
+        killStream(req);
+        s.channel.destroy(false);
+      } finally {
+        req.on('error', () => {});
+        drain(req);
+      }
       res.end();
       return;
     }
@@ -890,10 +919,11 @@ async function handleRequest(req, res) {
         payload = payload ? Buffer.concat([payload, body]) : body;
       }
       payload = payload || Buffer.alloc(0);
-      if (seqNum === 0 && !s.wasAuth && payload.length >= 17) {
-        const validPkt = payload[0] === STAGE_REV && Boolean(findUser(payload.subarray(1, 17)));
+      if (seqNum === 0 && !s.wasAuth && payload.length > 0) {
+        const validPkt = payload.length >= 17 && payload[0] === STAGE_REV && Boolean(findUser(payload.subarray(1, 17)));
         if (!validPkt) {
-          noteAuthFail(ip);
+          if (s.channel) s.channel.noteFailOnce();
+          else noteAuthFail(ip);
           s.close();
           return respondJson(res, 404, { ok: false, error: 'not found' });
         }
@@ -914,7 +944,7 @@ async function handleRequest(req, res) {
     } finally {
       s.release(reserve);
     }
-    res.setHeader(PAD_HEADER, paddingValue());
+    if (s.wasAuth || hasClientPadding(req)) res.setHeader(PAD_HEADER, paddingValue());
     if (!payload.length) res.setHeader('Cache-Control', 'no-store');
     return respond(res, 200);
   }
@@ -940,7 +970,7 @@ async function handleRequest(req, res) {
       else unauthGetByIp.delete(trackIp);
     };
     if (trackIp) unauthGetByIp.set(trackIp, (unauthGetByIp.get(trackIp) || 0) + 1);
-    res.setHeader(PAD_HEADER, paddingValue());
+    if (s.wasAuth || hasClientPadding(req)) res.setHeader(PAD_HEADER, paddingValue());
     res.setHeader('X-Accel-Buffering', 'no');
     res.setHeader('Cache-Control', 'no-store');
     res.setHeader('Content-Type', 'text/event-stream');
@@ -1020,4 +1050,4 @@ async function handleRequest(req, res) {
   return respondJson(res, 405, { ok: false, error: 'method not allowed' });
 }
 
-module.exports = { handler, handleRequest, extractMeta, extractHeaderPayload, clientIp, readBody, unauthGetByIp };
+module.exports = { handler, handleRequest, extractMeta, extractHeaderPayload, clientIp, readBody, unauthGetByIp, SID_RE, hasClientPadding };

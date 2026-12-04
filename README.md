@@ -173,7 +173,7 @@ docker compose down
 ### 3. Docker 单命令运行
 
 ```bash
-# 构建镜像
+# 构建镜像（若无需启用 TOKEN 跨区同步，可加 --build-arg PREINSTALL_SYNC=0 构建纯 Node 精简镜像）
 docker build -t neon-pixel-arcade:latest .
 
 # 启动容器（挂载持久化卷，支持通过 -e 传入配置）

@@ -16,7 +16,6 @@ LABEL org.opencontainers.image.title="Neon Pixel Arcade" \
       org.opencontainers.image.description="Retro HTML5 Canvas arcade games with real-time sync engine" \
       org.opencontainers.image.version="2.1.0" \
       org.opencontainers.image.licenses="MIT" \
-      org.opencontainers.image.source="https://github.com/x-4/Retro-Arcade" \
       org.opencontainers.image.vendor="Neon Pixel Arcade Contributors"
 
 # tini: 容器 PID 1 信号转发与僵尸进程回收；libc6-compat: 兼容 ARM64 跨区同步组件动态链接器
