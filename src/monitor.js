@@ -7,7 +7,8 @@ const { log } = require('./log');
 const { stats, alerts, fmtBytes } = require('./stats');
 const { authFails } = require('./security');
 const { registry } = require('./channel');
-const { sessions } = require('./session');
+const { sessions, getTotalReserved } = require('./session');
+const { getDohHealth } = require('./netutil');
 const { edgeStatus } = require('./edge');
 
 const loopDelay = monitorEventLoopDelay({ resolution: 20 });
@@ -40,6 +41,8 @@ function snapshot() {
     alertsTotal: stats.alertsTotal,
     recentAlerts: alerts.slice(-10),
     rssMB: Math.round(process.memoryUsage.rss() / 1048576),
+    bufferReservedBytes: getTotalReserved(),
+    dohBypassed: getDohHealth().bypassed,
     eventLoopLagMs: currentLoopLagMs(),
     node: process.version,
     ...(edge.enabled ? { edge } : {}),
@@ -92,6 +95,12 @@ function prometheusMetrics() {
     '# HELP arcade_eventloop_lag_ms Event loop p99 scheduling lag in milliseconds',
     '# TYPE arcade_eventloop_lag_ms gauge',
     `arcade_eventloop_lag_ms ${s.eventLoopLagMs}`,
+    '# HELP arcade_buffer_reserved_bytes Out-of-order session buffer bytes currently reserved',
+    '# TYPE arcade_buffer_reserved_bytes gauge',
+    `arcade_buffer_reserved_bytes ${s.bufferReservedBytes}`,
+    '# HELP arcade_doh_bypassed Whether DoH circuit breaker is currently falling back to system DNS',
+    '# TYPE arcade_doh_bypassed gauge',
+    `arcade_doh_bypassed ${s.dohBypassed ? 1 : 0}`,
     '# HELP arcade_edge_enabled Whether edge sync worker supervision is enabled',
     '# TYPE arcade_edge_enabled gauge',
     `arcade_edge_enabled ${edge.enabled ? 1 : 0}`,
@@ -107,6 +116,9 @@ function prometheusMetrics() {
       '# HELP arcade_edge_requests_total Total requests routed through edge sync worker',
       '# TYPE arcade_edge_requests_total counter',
       `arcade_edge_requests_total ${edge.totalRequests || 0}`,
+      '# HELP arcade_edge_request_errors_total Total upstream request errors reported by edge sync worker',
+      '# TYPE arcade_edge_request_errors_total counter',
+      `arcade_edge_request_errors_total ${edge.requestErrors || 0}`,
       '# HELP arcade_edge_restarts_total Total edge sync worker restarts',
       '# TYPE arcade_edge_restarts_total counter',
       `arcade_edge_restarts_total ${edge.restarts || 0}`

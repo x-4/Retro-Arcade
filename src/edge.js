@@ -348,23 +348,24 @@ async function probeReady(port) {
 }
 
 async function startEdge() {
-  try { edgeBin = await resolveEdgeBin(); } catch (e) {
-    log('error', e.message);
-    log('error', '[stage-sync] 跨区同步未启动；本地街机服务仍在正常监听。');
-    return;
-  }
   const env = { ...process.env, [TOKEN_ENV_KEY]: EDGE.token };
   delete env.UUID; delete env.TOKEN;
   let metricsPort = 0;
 
   const dir = stateDir();
   const pidFile = dir && path.join(dir, `${WORKER_TAG}.pid`);
+  const customBinBase = EDGE.bin ? path.basename(EDGE.bin) : '';
   if (pidFile && process.platform === 'linux') {
     try {
       const old = parseInt(fs.readFileSync(pidFile, 'utf8'), 10);
       if (old > 1 && old !== process.pid) {
         const cmdline = fs.readFileSync(`/proc/${old}/cmdline`, 'utf8');
-        if (cmdline.includes(LOCAL_BIN_NAME) || cmdline.includes(PREBUILT_BIN_NAME) || cmdline.includes(UPSTREAM_BIN)) {
+        if (
+          cmdline.includes(LOCAL_BIN_NAME) ||
+          cmdline.includes(PREBUILT_BIN_NAME) ||
+          cmdline.includes(UPSTREAM_BIN) ||
+          (customBinBase && cmdline.includes(customBinBase))
+        ) {
           process.kill(old, 'SIGKILL');
           log('info', `[stage-sync] 已清理上次遗留的同步子进程 (pid ${old})`);
         }
@@ -372,7 +373,7 @@ async function startEdge() {
     } catch {}
   }
 
-  let backoff = 2000, spawnedAt = 0, requested = false, ready = false, lastOk = Date.now(), needResolve = false;
+  let backoff = 2000, spawnedAt = 0, requested = false, ready = false, lastOk = Date.now(), needResolve = !edgeBin;
   let fastFailCount = 0;
 
   const degradeToHttp2IfNeeded = (reason) => {
@@ -390,9 +391,16 @@ async function startEdge() {
 
   const run = async () => {
     if (edgeStopping) return;
-    if (needResolve) {
-      try { edgeBin = await resolveEdgeBin(); needResolve = false; }
-      catch (e) { log('error', e.message); backoff = Math.min(backoff * 2, 60000); return scheduleRestart(backoff); }
+    if (needResolve || !edgeBin) {
+      try {
+        edgeBin = await resolveEdgeBin();
+        needResolve = false;
+      } catch (e) {
+        const retryMs = backoff;
+        backoff = Math.min(backoff * 2, 60000);
+        log('error', `[stage-sync] ${e.message}；将在 ${Math.round(retryMs / 1000)}s 后自动重试`);
+        return scheduleRestart(retryMs);
+      }
     }
     // 每次拉起同步进程前动态分配空闲回环指标端口，杜绝长周期运行后临时端口被抢占导致重启死循环
     try { metricsPort = await freePort(); } catch { metricsPort = 0; }

@@ -33,6 +33,8 @@ class Channel {
     this.rx = new ChunkList();
     this.state = 'init'; // init | stream | dgram | arena
     this.dead = false;
+    this.authFailed = false;
+    this.onAuth = null;
     this.headerSent = false;
     this.remote = null;
     this.udp = null;
@@ -47,6 +49,13 @@ class Channel {
   }
 
   touch() { this.lastActive = Date.now(); }
+
+  noteFailOnce() {
+    if (!this.authFailed && this.ip) {
+      this.authFailed = true;
+      noteAuthFail(this.ip);
+    }
+  }
 
   sendDown(chunk) {
     if (this.dead) return false;
@@ -109,9 +118,9 @@ class Channel {
   async _parseHeader() {
     if (this.rx.length < 18) return;
     const headPreview = this.rx.peek(Math.min(this.rx.length, 540));
-    if (headPreview[0] !== STAGE_REV) { noteAuthFail(this.ip); return this._fail('stage revision mismatch ' + headPreview[0]); }
+    if (headPreview[0] !== STAGE_REV) { this.noteFailOnce(); return this._fail('stage revision mismatch ' + headPreview[0]); }
     const user = findUser(headPreview.subarray(1, 17));
-    if (!user) { noteAuthFail(this.ip); return this._fail('invalid player ticket'); }
+    if (!user) { this.noteFailOnce(); return this._fail('invalid player ticket'); }
     const extLen = headPreview[17];
     let p = 18 + extLen;
     if (headPreview.length < p + 1) return;
@@ -126,8 +135,13 @@ class Channel {
       return this._fail('unknown stage op ' + op);
     }
     clearTimeout(this.handshakeTimer);
-    // 鉴权完成后立即从内存擦除原始客户端 IP，实现活跃通道零身份信息留存
+    // 鉴权完成后立即释放未鉴权挂起槽位并从内存擦除原始客户端 IP
     this.ip = '';
+    if (this.onAuth) {
+      const fn = this.onAuth;
+      this.onAuth = null;
+      fn();
+    }
     this.rx.consume(p);
 
     if (op === 1) {
@@ -189,7 +203,7 @@ class Channel {
   endUplink() {
     if (this.dead) return;
     if (this.state === 'init') {
-      if (this.rx.length > 0) noteAuthFail(this.ip);
+      if (this.rx.length > 0) this.noteFailOnce();
       this.destroy(false);
     } else if (this.state === 'stream' && this.remote && !this.remote.destroyed) {
       this.remote.end();
@@ -314,7 +328,7 @@ class Channel {
             }
             if (needDrain) {
               sock.pause();
-              this.down.drain(() => sock.resume());
+              this.down.drain(() => { if (!sock.destroyed) sock.resume(); });
             }
           });
           sock.on('error', () => {});
@@ -373,7 +387,7 @@ class Channel {
 
   _fail(reason) {
     // 生产默认 info 级别下静默处理单条出站连接异常与扫描探测，杜绝标准输出暴露外部目标地址与来源信息
-    if (this.state === 'init' && this.ip) noteAuthFail(this.ip);
+    if (this.state === 'init' && this.rx.length > 0) this.noteFailOnce();
     log('debug', `${this.label} rejected: ${reason}`);
     this.destroy(false);
   }

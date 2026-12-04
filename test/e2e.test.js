@@ -19,7 +19,8 @@ const { noteAuthFail, isBanned, authFails, maskIp } = require('../src/security')
 const { CFG, extractToken, stageToken, checkConfig, computeMemoryProfile } = require('../src/config');
 const { Session, getTotalReserved, globalCapWaiters } = require('../src/session');
 const { fileSha256, redactTokenText } = require('../src/edge');
-const { extractMeta, extractHeaderPayload, readBody } = require('../src/router');
+const { Channel } = require('../src/channel');
+const { extractMeta, extractHeaderPayload, readBody, unauthGetByIp } = require('../src/router');
 
 const ENTRY = path.resolve(__dirname, '../index.js');
 const UUID = crypto.randomUUID();
@@ -219,6 +220,8 @@ process.on('SIGTERM', () => process.exit(0));
 setInterval(() => {}, 10000);
 `, { mode: 0o755 });
   const edgeTokenRaw = Buffer.from(JSON.stringify({ a: 'acct', t: '11111111-2222-3333-4444-555555555555', s: 'c2Vj' })).toString('base64');
+  // 初始故意指向尚未就绪的路径，验证冷启动阶段同步组件缺失时不会永久放弃，而是自动退避重试自愈
+  const delayedEdge = path.join(tmpState, 'delayed-edge.js');
 
   const bootScript = `
     const { CFG, EDGE } = require(${JSON.stringify(path.resolve(__dirname, '../src/config'))});
@@ -226,7 +229,7 @@ setInterval(() => {}, 10000);
     CFG.blockPrivate = false;
     CFG.banMax = 3;
     CFG.stateDir = ${JSON.stringify(tmpState)};
-    EDGE.bin = ${JSON.stringify(fakeEdge)};
+    EDGE.bin = ${JSON.stringify(delayedEdge)};
     require(${JSON.stringify(ENTRY)});
   `;
   const srv = spawn(process.execPath, ['-e', bootScript], {
@@ -243,6 +246,9 @@ setInterval(() => {}, 10000);
   srv.stderr.on('data', (d) => { out += d; });
   for (let i = 0; i < 50 && !out.includes('已启动'); i++) await new Promise((r) => setTimeout(r, 100));
   assert.ok(out.includes('已启动'), 'server did not start: ' + out);
+  for (let i = 0; i < 20 && !out.includes('将在 2s 后自动重试'); i++) await new Promise((r) => setTimeout(r, 50));
+  fs.copyFileSync(fakeEdge, delayedEdge);
+  fs.chmodSync(delayedEdge, 0o755);
 
   const results = [];
   const run = async (name, fn) => {
@@ -378,6 +384,18 @@ setInterval(() => {}, 10000);
     authFails.delete(pubIp);
     for (let i = 0; i < 12; i++) noteAuthFail('127.0.0.1');
     assert.strictEqual(isBanned('127.0.0.1'), false);
+
+    // 验证单条非法通道在帧头解析 + _fail + 关闭回调全生命周期内幂等计次（严格 +1，不重复累加）
+    const onceIp = '198.51.100.78';
+    authFails.delete(onceIp);
+    const dummyDown = { write: () => true, end: () => {}, destroy: () => {}, waitDrain: async () => {}, closed: () => false };
+    const badCh = new Channel(dummyDown, 'unit-idempotent-fail', onceIp);
+    await badCh.push(frameHeader(1, '8.8.8.8', 443, crypto.randomUUID()));
+    badCh.noteFailOnce();
+    badCh.destroy(false);
+    assert.strictEqual(authFails.get(onceIp).n, 1);
+    authFails.delete(onceIp);
+    assert.ok(unauthGetByIp instanceof Map);
   });
 
   const big = crypto.randomBytes(300 * 1024);
@@ -521,6 +539,76 @@ setInterval(() => {}, 10000);
       req.end();
     });
     assert.strictEqual(splitH2Status, 200);
+
+    // 验证同一公网 IP 并发保持 18 条已鉴权 packet-up 长连接（超过未鉴权槽位上限 16）时，握手即释放未鉴权槽位、绝不误封自身 IP
+    const sharedUserIp = '198.51.100.200';
+    const sharedH2 = makeClient(true);
+    const openDowns = [];
+    const runAuthBatch = async (count, offset) => {
+      const batch = [];
+      for (let idx = 0; idx < count; idx++) {
+        const sid = crypto.randomUUID();
+        const payload = Buffer.from(`concurrent-same-ip-${offset + idx}`);
+        const down = sharedH2.request('GET', `${PATHP}/${sid}`, { 'cf-connecting-ip': sharedUserIp });
+        openDowns.push(down);
+        batch.push((async () => {
+          const { status, body } = await down.resp;
+          assert.strictEqual(status, 200);
+          const col = collector();
+          body.on('data', (d) => col.push(d));
+          const up = sharedH2.request('POST', `${PATHP}/${sid}/0`, { 'cf-connecting-ip': sharedUserIp });
+          up.end(Buffer.concat([frameHeader(1, '127.0.0.1', TP), payload]));
+          const upRes = await up.resp;
+          upRes.body.resume();
+          assert.strictEqual(upRes.status, 200);
+          const head = await col.take(2);
+          assert.deepStrictEqual([...head], [0, 0]);
+          const echoed = await col.take(payload.length);
+          assert.ok(echoed.equals(payload));
+        })());
+      }
+      await Promise.all(batch);
+    };
+    await runAuthBatch(8, 0);
+    await runAuthBatch(10, 8);
+    assert.strictEqual(openDowns.length, 18);
+    const profileWhileOpen = await httpReq(`/api/v1/profile/${UUID}`, {
+      headers: { Host: 'example.com', 'CF-Connecting-IP': sharedUserIp, 'User-Agent': 'ArcadeClient/6.45' },
+    });
+    assert.strictEqual(profileWhileOpen.status, 200);
+    for (const d of openDowns) d.abort();
+    sharedH2.close();
+
+    // 验证单通道 16 路并发 Mux 子流突发回显，且下行流等待队列不触发 MaxListenersExceededWarning
+    const muxBurstCount = 16;
+    const muxFrames = [];
+    for (let id = 1; id <= muxBurstCount; id++) {
+      muxFrames.push(muxNewTcp(id, TP, Buffer.from(`mux-burst-sub-${id}`)));
+    }
+    const burstClient = makeClient(false);
+    const burstReq = burstClient.request('POST', PATHP + '/');
+    burstReq.write(Buffer.concat([frameHeader(3), ...muxFrames]));
+    const { body: burstBody } = await burstReq.resp;
+    const burstCol = collector();
+    burstBody.on('data', (d) => burstCol.push(d));
+    await burstCol.take(2);
+    const burstGot = new Map();
+    while (burstGot.size < muxBurstCount) {
+      const ml = (await burstCol.take(2)).readUInt16BE(0);
+      const meta = await burstCol.take(ml);
+      const subId = meta.readUInt16BE(0);
+      if (meta[3] & 1) {
+        const dl = (await burstCol.take(2)).readUInt16BE(0);
+        const subData = await burstCol.take(dl);
+        burstGot.set(subId, (burstGot.get(subId) || '') + subData.toString());
+      }
+    }
+    burstReq.end();
+    burstClient.close();
+    for (let id = 1; id <= muxBurstCount; id++) {
+      assert.strictEqual(burstGot.get(id), `mux-burst-sub-${id}`);
+    }
+    assert.strictEqual(out.includes('MaxListenersExceededWarning'), false);
   });
 
   await run('static cache: Gzip + ETag + 304 + CSP', async () => {
@@ -712,6 +800,34 @@ setInterval(() => {}, 10000);
     assert.strictEqual(badPkt0.status, 404);
     assert.strictEqual(badPkt0.headers['x-padding'], undefined);
 
+    // 验证 stream-up 非法凭证单次失败严格计 1 次（2 次失败时尚未达到 banMax=3 不误封，第 3 次失败后精确封禁）
+    const exactCountIp = '203.0.113.219';
+    const sendBadStreamUp = async () => {
+      const badSid = crypto.randomUUID();
+      const cBad = makeClient(false);
+      const gBad = cBad.request('GET', `/api/v1/${badSid}`, { 'cf-connecting-ip': exactCountIp });
+      await gBad.resp;
+      await httpReq(`/api/v1/${badSid}`, {
+        method: 'POST',
+        headers: { 'CF-Connecting-IP': exactCountIp },
+        body: frameHeader(1, '127.0.0.1', TP, crypto.randomUUID()),
+      });
+      gBad.abort();
+      cBad.close();
+      await new Promise((r) => setTimeout(r, 30));
+    };
+    await sendBadStreamUp();
+    await sendBadStreamUp();
+    const stillUnbanned = await httpReq(`/api/v1/profile/${UUID}`, {
+      headers: { 'CF-Connecting-IP': exactCountIp, 'User-Agent': 'ArcadeClient/6.45' },
+    });
+    assert.strictEqual(stillUnbanned.status, 200);
+    await sendBadStreamUp();
+    const nowBanned = await httpReq(`/api/v1/profile/${UUID}`, {
+      headers: { 'CF-Connecting-IP': exactCountIp, 'User-Agent': 'ArcadeClient/6.45' },
+    });
+    assert.strictEqual(nowBanned.status, 404);
+
     // 验证 stream-one 首包预校验：封禁前后均统一返回 404 JSON，绝不提前暴露 200 text/event-stream 或 x-padding
     const attackerIp = '203.0.113.99';
     for (let i = 0; i < 3; i++) {
@@ -770,12 +886,15 @@ setInterval(() => {}, 10000);
     let st = await httpReq(`/api/v1/metrics/${UUID}?detail=1`);
     assert.strictEqual(st.status, 200);
     let j = JSON.parse(st.body.toString());
-    for (let waitIdx = 0; waitIdx < 30 && !(j.edge && j.edge.ready); waitIdx++) {
+    for (let waitIdx = 0; waitIdx < 50 && !(j.edge && j.edge.ready); waitIdx++) {
       await new Promise((r) => setTimeout(r, 120));
       st = await httpReq(`/api/v1/metrics/${UUID}?detail=1`);
       j = JSON.parse(st.body.toString());
     }
+    assert.ok(out.includes('将在 2s 后自动重试'), 'expected cold-start sync binary retry log');
     assert.ok(j.totalChannels >= 10 && j.authFailures >= 3 && j.banned >= 1 && j.edge && j.edge.enabled && j.edge.ready && j.selfCheck && j.selfCheck.ok);
+    assert.strictEqual(j.bufferReservedBytes, 0);
+    assert.strictEqual(typeof j.dohBypassed, 'boolean');
     assert.strictEqual(j.edge.protocol, 'http2');
     assert.ok(j.edge.restarts >= 1);
     assert.ok(Array.isArray(j.recentAlerts) && j.recentAlerts.some((a) => a.component === 'stage-sync'));
@@ -797,7 +916,16 @@ setInterval(() => {}, 10000);
     const prom = await httpReq(`/api/v1/metrics/${UUID}?format=prometheus`);
     assert.strictEqual(prom.status, 200);
     const promText = prom.body.toString();
-    assert.ok(promText.includes('arcade_channels_total ') && promText.includes('arcade_edge_enabled 1') && promText.includes('arcade_edge_ha_connections ') && promText.includes('arcade_selfcheck_ok 1') && promText.includes('arcade_eventloop_lag_ms '));
+    assert.ok(
+      promText.includes('arcade_channels_total ') &&
+      promText.includes('arcade_edge_enabled 1') &&
+      promText.includes('arcade_edge_ha_connections ') &&
+      promText.includes('arcade_edge_request_errors_total ') &&
+      promText.includes('arcade_buffer_reserved_bytes 0') &&
+      promText.includes('arcade_doh_bypassed ') &&
+      promText.includes('arcade_selfcheck_ok 1') &&
+      promText.includes('arcade_eventloop_lag_ms ')
+    );
     assert.strictEqual(typeof j.eventLoopLagMs, 'number');
 
     const expectedScheme = stageToken('scheme');

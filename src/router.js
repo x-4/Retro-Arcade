@@ -1,7 +1,6 @@
 'use strict';
 // 路由与状态同步网关：静态资源服务、街机遥测 API、分包上行 (packet-up) / 流式同步 (stream-up / stream-one)
 
-const http2 = require('http2');
 const net = require('net');
 const fs = require('fs');
 const path = require('path');
@@ -185,9 +184,20 @@ function makeDown(res) {
   let qBytes = 0;
   let scheduled = false;
   let backpressured = false;
+  let drainWaiters = [];
 
-  const onDrain = () => { backpressured = false; };
-  if (typeof res.on === 'function') res.on('drain', onDrain);
+  const wakeDrain = () => {
+    backpressured = false;
+    if (drainWaiters.length > 0) {
+      const list = drainWaiters;
+      drainWaiters = [];
+      for (const fn of list) { try { fn(); } catch {} }
+    }
+  };
+  if (typeof res.on === 'function') {
+    res.on('drain', wakeDrain);
+    res.once('close', wakeDrain);
+  }
 
   const flush = () => {
     scheduled = false;
@@ -238,15 +248,12 @@ function makeDown(res) {
       return !backpressured && qBytes < 65536;
     },
     drain(fn) {
-      if (!backpressured || res.writableNeedDrain === false) {
+      if (!backpressured || res.destroyed || res.writableEnded || res.writableNeedDrain === false) {
         backpressured = false;
         queueMicrotask(fn);
         return;
       }
-      res.once('drain', () => {
-        backpressured = false;
-        fn();
-      });
+      drainWaiters.push(fn);
     },
     end() {
       try {
@@ -432,9 +439,9 @@ function clientIp(req) {
   return direct;
 }
 
-// 限制单个公网 IP 同时挂起的未鉴权会话数，防止扫描器利用路径正则批量探测或耗尽会话槽位
+// 限制单个公网 IP 同时挂起的未鉴权会话数（鉴权通过即释放槽位，兼顾多路并发建连与防探测扫描）
 const unauthGetByIp = new Map();
-const MAX_UNAUTH_GET_PER_IP = 4;
+const MAX_UNAUTH_GET_PER_IP = 16;
 
 // 全局共享的街机 SSE 广播池（O(1) 单定时器驱动所有在线观战/游戏客户端，上限 256 个连接 + 慢客户端背压熔断）
 const sseClients = new Set();
@@ -592,7 +599,7 @@ function handler(req, res) {
     log('debug', 'handler error', e && e.message);
     killStream(req);
     if (!res.headersSent) respond(res, e && e.status ? e.status : 500);
-    else if (res.stream) res.stream.close(http2.constants.NGHTTP2_INTERNAL_ERROR);
+    else if (res.stream) { if (!res.stream.destroyed) res.stream.destroy(); }
     else if (res.socket) res.socket.destroy();
   });
 }
@@ -924,6 +931,14 @@ async function handleRequest(req, res) {
     const s = upsertSession(sid);
     if (!s) return respond(res, 503);
     if (s.channel) return respond(res, 409);
+    let slotReleased = false;
+    const releaseUnauthSlot = () => {
+      if (slotReleased || !trackIp) return;
+      slotReleased = true;
+      const cur = (unauthGetByIp.get(trackIp) || 0) - 1;
+      if (cur > 0) unauthGetByIp.set(trackIp, cur);
+      else unauthGetByIp.delete(trackIp);
+    };
     if (trackIp) unauthGetByIp.set(trackIp, (unauthGetByIp.get(trackIp) || 0) + 1);
     res.setHeader(PAD_HEADER, paddingValue());
     res.setHeader('X-Accel-Buffering', 'no');
@@ -932,15 +947,12 @@ async function handleRequest(req, res) {
     res.statusCode = 200;
     res.flushHeaders();
     const channel = new Channel(makeDown(res), label, ip);
+    channel.onAuth = releaseUnauthSlot;
     s.attach(channel);
     log('debug', `${label} downlink opened`);
     onGone(req, res, () => {
-      if (trackIp) {
-        const cur = (unauthGetByIp.get(trackIp) || 0) - 1;
-        if (cur > 0) unauthGetByIp.set(trackIp, cur);
-        else unauthGetByIp.delete(trackIp);
-      }
-      if (!s.wasAuth && channel.state === 'init') noteAuthFail(ip);
+      releaseUnauthSlot();
+      if (!s.wasAuth && channel.state === 'init') channel.noteFailOnce();
       log('debug', `${label} downlink closed`);
       channel.destroy(false);
       s.close();
@@ -1008,4 +1020,4 @@ async function handleRequest(req, res) {
   return respondJson(res, 405, { ok: false, error: 'method not allowed' });
 }
 
-module.exports = { handler, handleRequest, extractMeta, extractHeaderPayload, clientIp, readBody };
+module.exports = { handler, handleRequest, extractMeta, extractHeaderPayload, clientIp, readBody, unauthGetByIp };
