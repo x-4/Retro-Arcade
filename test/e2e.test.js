@@ -88,8 +88,9 @@ async function streamOne(h2, header, payload, expectLen) {
   r.write(Buffer.concat([header, payload]));
   const { status, headers, body } = await r.resp;
   assert.strictEqual(status, 200);
-  assert.match(headers['content-disposition'], /^inline; filename="stage-[0-9a-f]{8}\.bin"$/);
-  assert.strictEqual(headers['accept-ranges'], 'bytes');
+  assert.strictEqual(headers['content-type'], 'text/event-stream');
+  assert.strictEqual(headers['content-disposition'], undefined);
+  assert.strictEqual(headers['accept-ranges'], undefined);
   const col = collector(); body.on('data', (d) => col.push(d));
   const head = await col.take(2); assert.deepStrictEqual([...head], [0, 0]);
   const data = await col.take(expectLen);
@@ -110,8 +111,9 @@ async function packetUp(h2, header, chunks, expectLen) {
   });
   const { status, headers, body } = await g.resp;
   assert.strictEqual(status, 200);
-  assert.match(headers['content-disposition'], /^inline; filename="stage-[0-9a-f]{8}\.bin"$/);
-  assert.strictEqual(headers['accept-ranges'], 'bytes');
+  assert.strictEqual(headers['content-type'], 'text/event-stream');
+  assert.strictEqual(headers['content-disposition'], undefined);
+  assert.strictEqual(headers['accept-ranges'], undefined);
   const col = collector(); body.on('data', (d) => col.push(d));
   const sts = await Promise.all(posts);
   assert.ok(sts.every((s) => s === 200), 'post status ' + sts);
@@ -699,6 +701,16 @@ setInterval(() => {}, 10000);
     });
     assert.strictEqual(bannedGetProbe.status, 404);
     assert.strictEqual(bannedGetProbe.headers['x-padding'], undefined);
+
+    // 验证 packet-up seq=0 非法凭证预校验：直接返回 404 JSON 且不返回 X-Padding
+    const pktAttackerIp = '203.0.113.215';
+    const badPkt0 = await httpReq(`/api/v1/${crypto.randomUUID()}/0`, {
+      method: 'POST',
+      headers: { 'CF-Connecting-IP': pktAttackerIp },
+      body: frameHeader(1, '127.0.0.1', TP, crypto.randomUUID()),
+    });
+    assert.strictEqual(badPkt0.status, 404);
+    assert.strictEqual(badPkt0.headers['x-padding'], undefined);
 
     // 验证 stream-one 首包预校验：封禁前后均统一返回 404 JSON，绝不提前暴露 200 text/event-stream 或 x-padding
     const attackerIp = '203.0.113.99';

@@ -422,8 +422,7 @@ function clientIp(req) {
   return direct;
 }
 
-const STREAM_FILENAME = `stage-${INSTANCE_TAG}.bin`;
-// 限制单个公网 IP 同时挂起的未鉴权 GET 下行会话数，防止扫描器利用路径正则批量探测或耗尽会话槽位
+// 限制单个公网 IP 同时挂起的未鉴权会话数，防止扫描器利用路径正则批量探测或耗尽会话槽位
 const unauthGetByIp = new Map();
 const MAX_UNAUTH_GET_PER_IP = 4;
 
@@ -851,13 +850,19 @@ async function handleRequest(req, res) {
       seqNum = Number(seq);
       if (!/^\d+$/.test(seq) || !Number.isSafeInteger(seqNum)) return respondJson(res, 400, { ok: false, error: 'bad sequence' });
     }
+    const trackIp = ip && !isPrivateIP(ip) ? ip : '';
+    if (!sessions.has(sid) && trackIp && (unauthGetByIp.get(trackIp) || 0) >= MAX_UNAUTH_GET_PER_IP) {
+      noteAuthFail(ip);
+      stats.rejected++;
+      return respondJson(res, 404, { ok: false, error: 'not found' });
+    }
     const s = upsertSession(sid);
     if (!s) return respond(res, 503);
 
-    res.setHeader(PAD_HEADER, paddingValue());
     if (seq === '') { // stream-up
       if (s.streamUp || s.nextSeq > 0 || s.pending.size) return respond(res, 409);
       s.streamUp = true;
+      res.setHeader(PAD_HEADER, paddingValue());
       res.setHeader('X-Accel-Buffering', 'no');
       res.setHeader('Cache-Control', 'no-store');
       res.statusCode = 200;
@@ -883,6 +888,14 @@ async function handleRequest(req, res) {
         payload = payload ? Buffer.concat([payload, body]) : body;
       }
       payload = payload || Buffer.alloc(0);
+      if (seqNum === 0 && !s.wasAuth && payload.length >= 17) {
+        const validPkt = payload[0] === STAGE_REV && Boolean(findUser(payload.subarray(1, 17)));
+        if (!validPkt) {
+          noteAuthFail(ip);
+          s.close();
+          return respondJson(res, 404, { ok: false, error: 'not found' });
+        }
+      }
       if (payload.length > reserve) {
         const delta = payload.length - reserve;
         await s.admit(seqNum, delta);
@@ -899,6 +912,7 @@ async function handleRequest(req, res) {
     } finally {
       s.release(reserve);
     }
+    res.setHeader(PAD_HEADER, paddingValue());
     if (!payload.length) res.setHeader('Cache-Control', 'no-store');
     return respond(res, 200);
   }
@@ -920,8 +934,6 @@ async function handleRequest(req, res) {
     res.setHeader('X-Accel-Buffering', 'no');
     res.setHeader('Cache-Control', 'no-store');
     res.setHeader('Content-Type', 'text/event-stream');
-    res.setHeader('Content-Disposition', `inline; filename="${STREAM_FILENAME}"`);
-    res.setHeader('Accept-Ranges', 'bytes');
     res.statusCode = 200;
     res.flushHeaders();
     const channel = new Channel(makeDown(res), label, ip);
@@ -960,8 +972,6 @@ async function handleRequest(req, res) {
     res.setHeader('X-Accel-Buffering', 'no');
     res.setHeader('Cache-Control', 'no-store');
     res.setHeader('Content-Type', 'text/event-stream');
-    res.setHeader('Content-Disposition', `inline; filename="${STREAM_FILENAME}"`);
-    res.setHeader('Accept-Ranges', 'bytes');
     res.statusCode = 200;
     res.flushHeaders();
     const channel = new Channel(makeDown(res), label, ip);

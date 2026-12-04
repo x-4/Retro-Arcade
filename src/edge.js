@@ -523,7 +523,11 @@ async function startEdge() {
               recordAlert('warn', 'stage-sync', '跨区同步连接中断，正在探测自动恢复…');
             }
             const maxFails = EDGE.maxConsecutiveFails || 5;
-            if (metricsPort && consecutiveProbeFails >= maxFails && (Date.now() - spawnedAt > 25000)) {
+            if (activeProtocol === 'auto' && !ready && activeConns.size === 0 && (Date.now() - spawnedAt > 12000)) {
+              consecutiveProbeFails = 0;
+              lastOk = Date.now();
+              restartEdge('auto-connect-timeout(12s)');
+            } else if (metricsPort && consecutiveProbeFails >= maxFails && (Date.now() - spawnedAt > 25000)) {
               consecutiveProbeFails = 0;
               lastOk = Date.now();
               restartEdge(`consecutive-probe-failures(${maxFails})`);
