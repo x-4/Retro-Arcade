@@ -1,5 +1,5 @@
 'use strict';
-// 街机四合一核心引擎 (v2.0)：全服高分榜持久化 + 全服幽灵车轨迹回放池 + 实时网络律动与关卡种子同构耦合
+// 街机六合一核心引擎 (v2.2)：全服高分榜持久化 + 全服幽灵车轨迹回放池 + 实时网络律动与关卡种子同构耦合
 
 const fs = require('fs');
 const path = require('path');
@@ -8,7 +8,7 @@ const { ROOT, CFG, INSTANCE_TAG, stateDir } = require('./config');
 const { stats, mixStageSeed } = require('./stats');
 
 const MAX_ENTRIES = 15;
-const VALID_GAMES = ['snake', 'breakout', 'invaders', 'runner'];
+const VALID_GAMES = ['snake', 'breakout', 'invaders', 'runner', 'tetris', 'pacman'];
 const DEFAULT_BOARD = {
   snake: [
     { name: 'NEO', score: 420, ts: 1700000000000 },
@@ -30,6 +30,16 @@ const DEFAULT_BOARD = {
     { name: 'KAI', score: 860, ts: 1700000000000 },
     { name: 'ZED', score: 540, ts: 1700000000000 },
   ],
+  tetris: [
+    { name: 'TET', score: 1600, ts: 1700000000000 },
+    { name: 'RIX', score: 980, ts: 1700000000000 },
+    { name: 'BLK', score: 520, ts: 1700000000000 },
+  ],
+  pacman: [
+    { name: 'PAC', score: 1450, ts: 1700000000000 },
+    { name: 'WAK', score: 890, ts: 1700000000000 },
+    { name: 'DOT', score: 460, ts: 1700000000000 },
+  ],
   plays: 0,
 };
 
@@ -46,8 +56,8 @@ const ghostFrames = [
   { g: 'runner', y: 365, s: 2 },
 ];
 
-// 全服幽灵回放轨迹池（内存环形缓存最近 20 条，预置 4 条出厂经典高分演示录像）
-const MAX_REPLAYS = 20;
+// 全服幽灵回放轨迹池（内存环形缓存最近 24 条，预置 6 条出厂经典高分演示录像）
+const MAX_REPLAYS = 24;
 const replaysMap = new Map([
   ['demo-runner-01', {
     id: 'demo-runner-01',
@@ -106,6 +116,32 @@ const replaysMap = new Map([
       [400, 'fire'], [800, 'right'], [1200, 'fire'], [1600, 'left'],
       [2000, 'fire'], [2500, 'right'], [3000, 'fire'], [3800, 'fire'],
       [4500, 'left'], [5200, 'fire'], [6000, 'fire'], [7500, 'right'],
+    ],
+  }],
+  ['demo-tetris-01', {
+    id: 'demo-tetris-01',
+    game: 'tetris',
+    name: 'TET',
+    score: 1600,
+    durationMs: 16000,
+    ts: 1700000000000,
+    actions: [
+      [400, 'rotate'], [800, 'left'], [1200, 'drop'], [1900, 'right'],
+      [2400, 'rotate'], [2900, 'drop'], [3600, 'left'], [4300, 'drop'],
+      [5100, 'right'], [5900, 'rotate'], [6500, 'drop'], [7600, 'drop'],
+    ],
+  }],
+  ['demo-pacman-01', {
+    id: 'demo-pacman-01',
+    game: 'pacman',
+    name: 'PAC',
+    score: 1450,
+    durationMs: 16000,
+    ts: 1700000000000,
+    actions: [
+      [300, 'left'], [1100, 'up'], [1900, 'right'], [2800, 'down'],
+      [3600, 'left'], [4500, 'up'], [5400, 'right'], [6500, 'down'],
+      [7600, 'left'], [8800, 'up'], [10200, 'right'], [11800, 'down'],
     ],
   }],
 ]);
@@ -188,6 +224,8 @@ function loadBoard() {
           breakout: raw.breakout.slice(0, MAX_ENTRIES),
           invaders: Array.isArray(raw.invaders) ? raw.invaders.slice(0, MAX_ENTRIES) : JSON.parse(JSON.stringify(DEFAULT_BOARD.invaders)),
           runner: Array.isArray(raw.runner) ? raw.runner.slice(0, MAX_ENTRIES) : JSON.parse(JSON.stringify(DEFAULT_BOARD.runner)),
+          tetris: Array.isArray(raw.tetris) ? raw.tetris.slice(0, MAX_ENTRIES) : JSON.parse(JSON.stringify(DEFAULT_BOARD.tetris)),
+          pacman: Array.isArray(raw.pacman) ? raw.pacman.slice(0, MAX_ENTRIES) : JSON.parse(JSON.stringify(DEFAULT_BOARD.pacman)),
           plays: Number(raw.plays) || 0,
         };
         return board;
@@ -352,6 +390,8 @@ function getPulse() {
       breakout: b.breakout.slice(0, 8),
       invaders: b.invaders.slice(0, 8),
       runner: b.runner.slice(0, 8),
+      tetris: b.tetris.slice(0, 8),
+      pacman: b.pacman.slice(0, 8),
     },
   };
 }

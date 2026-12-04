@@ -5,6 +5,7 @@
  *
  * 环境变量：
  *   PORT          全局监听端口（默认 8080）
+ *   LISTEN        监听绑定地址（默认双栈 ::，Compose 映射默认 0.0.0.0）
  *   UUID          接口与会话令牌 UUID（不设则首次启动自动生成并持久化到 uuid 文件）
  *   TOKEN         边缘状态同步扩展令牌（可选）
  */
@@ -18,6 +19,7 @@ if (process.argv.includes('--help') || process.argv.includes('-h')) {
 用法: [环境变量...] node index.js [--check] [--healthcheck] [--help]
 环境变量：
   PORT            全局监听端口（默认 8080）
+  LISTEN          监听绑定地址（可选，如 127.0.0.1 或 0.0.0.0）
   UUID            接口与会话令牌 UUID（不设则首次启动自动生成并持久化到 uuid 文件）
   TOKEN           边缘同步扩展令牌（可选）
 CLI 选项：
@@ -43,7 +45,9 @@ if (process.argv.includes('--healthcheck')) {
     } catch {}
   }
   const port = parseInt(rawPort || '8080', 10) || 8080;
-  const req = http.get({ host: '127.0.0.1', port, path: '/healthz', timeout: 4000 }, (res) => {
+  const rawListen = (process.env.LISTEN || '').trim();
+  const host = (!rawListen || rawListen === '0.0.0.0' || rawListen === '::') ? '127.0.0.1' : rawListen;
+  const req = http.get({ host, port, path: '/healthz', timeout: 4000 }, (res) => {
     res.resume();
     process.exit(res.statusCode === 200 ? 0 : 1);
   });

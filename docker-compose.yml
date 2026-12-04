@@ -6,7 +6,7 @@ services:
     restart: unless-stopped
     stop_grace_period: 12s
     ports:
-      - "${LISTEN_IP:-0.0.0.0}:${PORT:-8080}:${PORT:-8080}/tcp"
+      - "${LISTEN:-0.0.0.0}:${PORT:-8080}:${PORT:-8080}/tcp"
     environment:
       PORT: "${PORT:-8080}"
       UUID: "${UUID:-}"

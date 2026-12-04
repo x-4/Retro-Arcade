@@ -169,6 +169,7 @@ function main() {
 用法: [环境变量...] node index.js [--check] [--healthcheck] [--help]
 环境变量：
   PORT            全局监听端口（默认 8080）
+  LISTEN          监听绑定地址（可选，如 127.0.0.1 或 0.0.0.0）
   UUID            接口与会话令牌 UUID（不设则首次启动自动生成并持久化到 uuid 文件）
   TOKEN           边缘同步扩展令牌（可选）
 CLI 选项：
@@ -204,7 +205,7 @@ CLI 选项：
     const dispHost = (CFG.listen === '0.0.0.0' || CFG.listen === '::') ? 'localhost' : CFG.listen;
     console.log('═══════════════ NEON PIXEL ARCADE 服务已启动 ═══════════════');
     console.log(`监听:   ${CFG.listen === '::' ? '[::]' : CFG.listen}:${CFG.port}  (HTTP: http/1.1 + h2c)`);
-    console.log(`站点:   http://${dispHost}:${CFG.port}/  (复古街机四合一: 贪吃蛇 / 打砖块 / 星际战机 / 赛博疾行)`);
+    console.log(`站点:   http://${dispHost}:${CFG.port}/  (复古街机六合一: 贪吃蛇 / 打砖块 / 星际战机 / 赛博疾行 / 俄罗斯方块 / 吃豆迷宫)`);
     console.log(`接口:   ${BASE === '/' ? '/' : BASE.slice(0, -1)}`);
     const file = uuidSource.replace(/^(file|new):/, '');
     const srcNote = uuidSource === 'env' ? '环境变量 UUID' :

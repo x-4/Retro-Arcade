@@ -54,7 +54,7 @@
     lanes: [0, 1, 2, 3],
     ghost: [],
   };
-  const leaderboards = { snake: [], breakout: [], invaders: [], runner: [] };
+  const leaderboards = { snake: [], breakout: [], invaders: [], runner: [], tetris: [], pacman: [] };
 
   function fmtFlux(bps) {
     if (bps >= 1048576) return (bps / 1048576).toFixed(2) + ' MB/s';
@@ -102,7 +102,7 @@
       cabinetEl.classList.toggle('overdrive', pulse.multiplier >= 1.25);
     }
     if (data && data.leaderboard) {
-      for (const g of ['snake', 'breakout', 'invaders', 'runner']) {
+      for (const g of ['snake', 'breakout', 'invaders', 'runner', 'tetris', 'pacman']) {
         if (Array.isArray(data.leaderboard[g])) leaderboards[g] = data.leaderboard[g];
         const top = leaderboards[g][0] ? leaderboards[g][0].score : 0;
         if (top > highs[g]) highs[g] = top;
@@ -228,6 +228,8 @@
     if (activeGame === 'snake') snake.reset();
     else if (activeGame === 'breakout') breakout.reset();
     else if (activeGame === 'invaders') invaders.reset();
+    else if (activeGame === 'tetris') tetris.reset();
+    else if (activeGame === 'pacman') pacman.reset();
     else runner.reset();
     sound.start();
   }
@@ -260,6 +262,17 @@
       } else if (activeGame === 'runner') {
         if (actionName === 'jump') runner.jump();
         else if (actionName === 'slide') runner.slam(true);
+      } else if (activeGame === 'tetris') {
+        if (actionName === 'left') tetris.move(-1);
+        else if (actionName === 'right') tetris.move(1);
+        else if (actionName === 'rotate') tetris.rotate();
+        else if (actionName === 'down') tetris.softDrop();
+        else if (actionName === 'drop') tetris.hardDrop();
+      } else if (activeGame === 'pacman') {
+        if (actionName === 'up') pacman.setDir(0, -1);
+        else if (actionName === 'down') pacman.setDir(0, 1);
+        else if (actionName === 'left') pacman.setDir(-1, 0);
+        else if (actionName === 'right') pacman.setDir(1, 0);
       }
       replayCursor++;
     }
@@ -315,6 +328,14 @@
     runner: {
       bass: [146.8, 146.8, 174.6, 220, 196, 174.6, 164.8, 130.8],
       lead: [587.3, 784, 880, 784, 698.5, 659.3, 587.3, 880],
+    },
+    tetris: {
+      bass: [164.8, 123.5, 130.8, 146.8, 130.8, 123.5, 110, 110],
+      lead: [659.3, 493.9, 523.3, 587.3, 523.3, 493.9, 440, 523.3],
+    },
+    pacman: {
+      bass: [130.8, 196, 164.8, 130.8, 138.6, 207.7, 174.6, 138.6],
+      lead: [523.3, 1046.5, 784, 659.3, 554.4, 1108.7, 830.6, 698.5],
     },
   };
 
@@ -498,6 +519,8 @@
     breakout: parseInt(localStorage.getItem('arcade_high_breakout') || '0', 10),
     invaders: parseInt(localStorage.getItem('arcade_high_invaders') || '0', 10),
     runner: parseInt(localStorage.getItem('arcade_high_runner') || '0', 10),
+    tetris: parseInt(localStorage.getItem('arcade_high_tetris') || '0', 10),
+    pacman: parseInt(localStorage.getItem('arcade_high_pacman') || '0', 10),
   };
 
   // ──────────────────── 街机成就徽章系统 (Arcade Achievements) ────────────────────
@@ -539,6 +562,12 @@
     if (activeGame === 'runner' && (runner.sector >= 2 || runner.combo >= 4)) {
       unlockAchievement('cyber_phantom', 'CYBER PHANTOM');
     }
+    if (activeGame === 'tetris' && (tetris.lines >= 4 || tetris.lastClear >= 2)) {
+      unlockAchievement('matrix_architect', 'MATRIX ARCHITECT');
+    }
+    if (activeGame === 'pacman' && (pacman.ghostKills >= 1 || pacman.stage >= 2)) {
+      unlockAchievement('ghost_hunter', 'GHOST HUNTER');
+    }
     if (score >= 1500 || (score >= 600 && (pulse.multiplier || 1) >= 1.2)) {
       unlockAchievement('overdrive', 'OVERDRIVE');
     }
@@ -574,6 +603,12 @@
     } else if (activeGame === 'invaders') {
       extraLabelEl.textContent = `WAVE ${invaders.wave}`;
       extraValueEl.textContent = '▲'.repeat(Math.max(0, invaders.lives)) + (invaders.shield > 0 ? '🛡' : '');
+    } else if (activeGame === 'tetris') {
+      extraLabelEl.textContent = tetris.combo > 1 ? `COMBO x${tetris.combo}` : `LV.${tetris.level}`;
+      extraValueEl.textContent = `${tetris.lines} LN`;
+    } else if (activeGame === 'pacman') {
+      extraLabelEl.textContent = `STAGE ${pacman.stage}`;
+      extraValueEl.textContent = '●'.repeat(Math.max(0, pacman.lives)) + (pacman.frightMs > 0 ? '⚡' : '');
     } else {
       extraLabelEl.textContent = runner.combo > 1 ? `COMBO x${runner.combo}` : `SECTOR ${runner.sector}`;
       extraValueEl.textContent = (runner.shield > 0 ? '🛡 ' : '') + (runner.dashCooldown <= 0 ? '⚡READY' : '⚡SYNC');
@@ -592,6 +627,10 @@
       overlayHint.textContent = '左右方向键 / A D / 鼠标移动挡板 · 接住掉落胶囊强化 · 空格键发球';
     } else if (activeGame === 'invaders') {
       overlayHint.textContent = '左右键 / A D / 鼠标移动战机 · 空格键/点击发射激光 · [P] 暂停';
+    } else if (activeGame === 'tetris') {
+      overlayHint.textContent = '左右键 / A D 平移 · 上键/W/点击 旋转 · 下键/S 软降 · 空格键激光硬降';
+    } else if (activeGame === 'pacman') {
+      overlayHint.textContent = '方向键 / WASD 控制预转向 · 吞下四角能量丸反噬幽灵 · 左右边缘瞬间折跃';
     } else {
       overlayHint.textContent = '上键/W/空格 二段跳 · 右键/D 量子冲刺破障 · 下键/S 极速下潜';
     }
@@ -607,6 +646,8 @@
       if (activeGame === 'snake') snake.reset();
       else if (activeGame === 'breakout') breakout.reset();
       else if (activeGame === 'invaders') invaders.reset();
+      else if (activeGame === 'tetris') tetris.reset();
+      else if (activeGame === 'pacman') pacman.reset();
       else runner.reset();
       return;
     }
@@ -1599,6 +1640,581 @@
     },
   };
 
+  // ──────────────────── 游戏 5：俄罗斯方块 NEON TETRIS（7-Bag + 幽灵落点 + 踢墙旋转 + 激光硬降） ────────────────────
+  const TW = 10, TH = 18, TC = 22, TOX = 155, TOY = 27;
+  const TETROMINOES = [
+    { name: 'I', color: '#00f5d4', m: [[0,0,0,0],[1,1,1,1],[0,0,0,0],[0,0,0,0]] },
+    { name: 'O', color: '#fee440', m: [[1,1],[1,1]] },
+    { name: 'T', color: '#c77dff', m: [[0,1,0],[1,1,1],[0,0,0]] },
+    { name: 'S', color: '#38b000', m: [[0,1,1],[1,1,0],[0,0,0]] },
+    { name: 'Z', color: '#ff2a85', m: [[1,1,0],[0,1,1],[0,0,0]] },
+    { name: 'J', color: '#4cc9f0', m: [[1,0,0],[1,1,1],[0,0,0]] },
+    { name: 'L', color: '#ff9e00', m: [[0,0,1],[1,1,1],[0,0,0]] },
+  ];
+
+  function rotMatCW(mat) {
+    const n = mat.length;
+    const out = Array.from({ length: n }, () => Array(n).fill(0));
+    for (let r = 0; r < n; r++) {
+      for (let c = 0; c < n; c++) out[c][n - 1 - r] = mat[r][c];
+    }
+    return out;
+  }
+
+  const tetris = {
+    grid: [],
+    bag: [],
+    cur: null,
+    next: null,
+    accum: 0,
+    aiAccum: 0,
+    aiPlan: null,
+    lines: 0,
+    level: 1,
+    combo: 0,
+    lastClear: 0,
+    beamX: -1,
+    beamAlpha: 0,
+    reset() {
+      this.grid = Array.from({ length: TH }, () => Array(TW).fill(null));
+      this.bag = [];
+      this.accum = 0;
+      this.aiAccum = 0;
+      this.aiPlan = null;
+      this.lines = 0;
+      this.level = 1;
+      this.combo = 0;
+      this.lastClear = 0;
+      this.beamAlpha = 0;
+      this.next = this.pullBag();
+      this.spawn();
+    },
+    pullBag() {
+      if (this.bag.length === 0) {
+        this.bag = [0, 1, 2, 3, 4, 5, 6];
+        for (let i = this.bag.length - 1; i > 0; i--) {
+          const j = Math.floor(Math.random() * (i + 1));
+          const tmp = this.bag[i]; this.bag[i] = this.bag[j]; this.bag[j] = tmp;
+        }
+      }
+      const def = TETROMINOES[this.bag.pop()];
+      return { name: def.name, color: def.color, m: def.m.map((r) => r.slice()), x: 0, y: 0 };
+    },
+    spawn() {
+      this.cur = this.next || this.pullBag();
+      this.next = this.pullBag();
+      this.cur.x = Math.floor((TW - this.cur.m.length) / 2);
+      this.cur.y = 0;
+      this.aiPlan = null;
+      if (this.collides(this.cur.m, this.cur.x, this.cur.y)) {
+        beep(140, 0.25, 'sawtooth', 0.1, 70);
+        onGameOver();
+      }
+    },
+    collides(mat, px, py, board = this.grid) {
+      for (let r = 0; r < mat.length; r++) {
+        for (let c = 0; c < mat[r].length; c++) {
+          if (!mat[r][c]) continue;
+          const nx = px + c, ny = py + r;
+          if (nx < 0 || nx >= TW || ny >= TH) return true;
+          if (ny >= 0 && board[ny][nx]) return true;
+        }
+      }
+      return false;
+    },
+    ghostY() {
+      if (!this.cur) return 0;
+      let gy = this.cur.y;
+      while (!this.collides(this.cur.m, this.cur.x, gy + 1)) gy++;
+      return gy;
+    },
+    move(dx) {
+      if (!this.cur) return false;
+      if (!this.collides(this.cur.m, this.cur.x + dx, this.cur.y)) {
+        this.cur.x += dx;
+        beep(360, 0.03, 'triangle', 0.035);
+        return true;
+      }
+      return false;
+    },
+    rotate() {
+      if (!this.cur) return;
+      const rotated = rotMatCW(this.cur.m);
+      for (const kick of [0, -1, 1, -2, 2]) {
+        if (!this.collides(rotated, this.cur.x + kick, this.cur.y)) {
+          this.cur.m = rotated;
+          this.cur.x += kick;
+          beep(540, 0.045, 'square', 0.045, 680);
+          return;
+        }
+      }
+    },
+    softDrop() {
+      if (!this.cur) return;
+      if (!this.collides(this.cur.m, this.cur.x, this.cur.y + 1)) {
+        this.cur.y++;
+        this.accum = 0;
+        if (state === 'playing') addScore(1);
+      } else {
+        this.lock();
+      }
+    },
+    hardDrop() {
+      if (!this.cur) return;
+      const gy = this.ghostY();
+      const dist = Math.max(0, gy - this.cur.y);
+      this.cur.y = gy;
+      this.beamX = TOX + (this.cur.x + this.cur.m.length / 2) * TC;
+      this.beamAlpha = 0.75;
+      if (state === 'playing' && dist > 0) addScore(dist * 2);
+      beep(240, 0.07, 'triangle', 0.08, 120);
+      triggerShake(3, 80);
+      this.lock();
+    },
+    lock() {
+      const p = this.cur;
+      if (!p) return;
+      for (let r = 0; r < p.m.length; r++) {
+        for (let c = 0; c < p.m[r].length; c++) {
+          if (!p.m[r][c]) continue;
+          const gx = p.x + c, gy = p.y + r;
+          if (gy >= 0 && gy < TH && gx >= 0 && gx < TW) this.grid[gy][gx] = p.color;
+        }
+      }
+      let cleared = 0;
+      for (let r = TH - 1; r >= 0; r--) {
+        if (this.grid[r].every(Boolean)) {
+          const py = TOY + r * TC + TC / 2;
+          spawnParticles(TOX + (TW * TC) / 2, py, '#00f5d4', 16);
+          this.grid.splice(r, 1);
+          this.grid.unshift(Array(TW).fill(null));
+          cleared++;
+          r++;
+        }
+      }
+      this.lastClear = cleared;
+      if (cleared > 0) {
+        this.lines += cleared;
+        this.combo++;
+        this.level = Math.min(15, 1 + Math.floor(this.lines / 8));
+        const baseTable = [0, 100, 300, 500, 800];
+        const tagTable = ['', 'SINGLE', 'DOUBLE', 'TRIPLE', 'TETRIS!'];
+        const pts = (baseTable[cleared] || 800) * this.level + (this.combo > 1 ? this.combo * 25 : 0);
+        addScore(pts, TOX + (TW * TC) / 2, TOY + 120, tagTable[cleared]);
+        playPowerUpSound();
+        triggerShake(cleared >= 4 ? 7 : 4, 160);
+      } else {
+        this.combo = 0;
+        if (state === 'playing') syncHud();
+      }
+      this.spawn();
+    },
+    step(dt) {
+      if (this.beamAlpha > 0) this.beamAlpha = Math.max(0, this.beamAlpha - dt * 0.004);
+      const interval = Math.max(105, 560 - (this.level - 1) * 34);
+      this.accum += dt;
+      if (this.accum >= interval) {
+        this.accum = 0;
+        if (!this.cur) return;
+        if (!this.collides(this.cur.m, this.cur.x, this.cur.y + 1)) {
+          this.cur.y++;
+        } else {
+          this.lock();
+        }
+      }
+    },
+    drawCell(px, py, color, alpha = 1) {
+      ctx.save();
+      ctx.globalAlpha = alpha;
+      ctx.fillStyle = color;
+      ctx.shadowColor = color;
+      ctx.shadowBlur = 6;
+      ctx.fillRect(px + 1, py + 1, TC - 2, TC - 2);
+      ctx.shadowBlur = 0;
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.25)';
+      ctx.fillRect(px + 2, py + 2, TC - 4, 3);
+      ctx.restore();
+    },
+    draw() {
+      const bw = TW * TC, bh = TH * TC;
+      ctx.save();
+      ctx.fillStyle = 'rgba(8, 11, 24, 0.88)';
+      ctx.fillRect(TOX, TOY, bw, bh);
+      ctx.strokeStyle = 'rgba(0, 245, 212, 0.35)';
+      ctx.lineWidth = 2;
+      ctx.strokeRect(TOX - 1, TOY - 1, bw + 2, bh + 2);
+
+      ctx.strokeStyle = 'rgba(122, 134, 182, 0.1)';
+      ctx.lineWidth = 1;
+      for (let c = 1; c < TW; c++) {
+        ctx.beginPath(); ctx.moveTo(TOX + c * TC, TOY); ctx.lineTo(TOX + c * TC, TOY + bh); ctx.stroke();
+      }
+      for (let r = 1; r < TH; r++) {
+        ctx.beginPath(); ctx.moveTo(TOX, TOY + r * TC); ctx.lineTo(TOX + bw, TOY + r * TC); ctx.stroke();
+      }
+
+      if (this.beamAlpha > 0 && this.beamX > 0) {
+        ctx.fillStyle = `rgba(0, 245, 212, ${this.beamAlpha * 0.25})`;
+        ctx.fillRect(this.beamX - TC, TOY, TC * 2, bh);
+      }
+
+      for (let r = 0; r < TH; r++) {
+        for (let c = 0; c < TW; c++) {
+          if (this.grid[r][c]) this.drawCell(TOX + c * TC, TOY + r * TC, this.grid[r][c]);
+        }
+      }
+
+      if (this.cur) {
+        const gy = this.ghostY();
+        for (let r = 0; r < this.cur.m.length; r++) {
+          for (let c = 0; c < this.cur.m[r].length; c++) {
+            if (!this.cur.m[r][c]) continue;
+            if (gy !== this.cur.y) {
+              ctx.strokeStyle = this.cur.color;
+              ctx.globalAlpha = 0.35;
+              ctx.lineWidth = 1.5;
+              ctx.strokeRect(TOX + (this.cur.x + c) * TC + 2, TOY + (gy + r) * TC + 2, TC - 4, TC - 4);
+              ctx.globalAlpha = 1;
+            }
+            this.drawCell(TOX + (this.cur.x + c) * TC, TOY + (this.cur.y + r) * TC, this.cur.color);
+          }
+        }
+      }
+
+      // 右侧 NEXT 预览面板与状态矩阵
+      const rx = TOX + bw + 26, ry = TOY + 8;
+      ctx.fillStyle = 'rgba(16, 19, 34, 0.9)';
+      ctx.strokeStyle = 'rgba(0, 245, 212, 0.3)';
+      ctx.lineWidth = 1.5;
+      ctx.fillRect(rx, ry, 128, 112);
+      ctx.strokeRect(rx, ry, 128, 112);
+      ctx.font = 'bold 11px "JetBrains Mono", monospace';
+      ctx.fillStyle = '#00f5d4';
+      ctx.textAlign = 'center';
+      ctx.fillText('NEXT BLOCK', rx + 64, ry + 20);
+      if (this.next) {
+        const nm = this.next.m;
+        const ox = rx + Math.floor((128 - nm.length * 18) / 2);
+        const oy = ry + 34;
+        for (let r = 0; r < nm.length; r++) {
+          for (let c = 0; c < nm[r].length; c++) {
+            if (!nm[r][c]) continue;
+            ctx.fillStyle = this.next.color;
+            ctx.shadowColor = this.next.color;
+            ctx.shadowBlur = 5;
+            ctx.fillRect(ox + c * 18 + 1, oy + r * 18 + 1, 16, 16);
+            ctx.shadowBlur = 0;
+          }
+        }
+      }
+
+      ctx.fillStyle = 'rgba(16, 19, 34, 0.9)';
+      ctx.fillRect(rx, ry + 128, 128, 126);
+      ctx.strokeRect(rx, ry + 128, 128, 126);
+      ctx.fillStyle = '#7a86b6';
+      ctx.fillText('LEVEL', rx + 64, ry + 150);
+      ctx.font = 'bold 18px "JetBrains Mono", monospace';
+      ctx.fillStyle = '#fee440';
+      ctx.fillText(String(this.level), rx + 64, ry + 173);
+      ctx.font = 'bold 11px "JetBrains Mono", monospace';
+      ctx.fillStyle = '#7a86b6';
+      ctx.fillText('LINES CLEARED', rx + 64, ry + 204);
+      ctx.font = 'bold 18px "JetBrains Mono", monospace';
+      ctx.fillStyle = '#00f5d4';
+      ctx.fillText(String(this.lines), rx + 64, ry + 228);
+
+      // 左侧快捷键微缩图例
+      ctx.textAlign = 'left';
+      ctx.font = '10px "JetBrains Mono", monospace';
+      ctx.fillStyle = 'rgba(154, 167, 216, 0.78)';
+      const lx = 22, ly = TOY + 30;
+      ctx.fillText('▲ / W : 旋转', lx, ly);
+      ctx.fillText('◀ / ▶ : 平移', lx, ly + 22);
+      ctx.fillText('▼ / S : 软降', lx, ly + 44);
+      ctx.fillText('SPACE : 硬降', lx, ly + 66);
+      ctx.restore();
+    },
+  };
+
+  // ──────────────────── 游戏 6：吃豆迷宫 CYBER PAC-MAZE（预转向 + 能量大力丸 + 蓝化追猎 + 左右折跃门） ────────────────────
+  const PW = 19, PH = 15, PC = 26, POX = 53, POY = 30;
+  const PAC_TEMPLATE = [
+    '1111111111111111111',
+    '1200000001000000021',
+    '1011011101011101101',
+    '1000000000000000001',
+    '1011010111110101101',
+    '1000010001000100001',
+    '1111011131311101111',
+    '3333033333333303333',
+    '1111010113110101111',
+    '1000000133310000001',
+    '1011010111110101101',
+    '1001000003000001001',
+    '1101011101011101011',
+    '1200000000000000021',
+    '1111111111111111111',
+  ];
+
+  const pacman = {
+    map: [],
+    dotsLeft: 0,
+    stage: 1,
+    lives: 3,
+    px: 9,
+    py: 11,
+    dir: { x: -1, y: 0 },
+    nextDir: { x: -1, y: 0 },
+    stepAccum: 0,
+    ghostAccum: 0,
+    frightMs: 0,
+    chainKills: 0,
+    ghostKills: 0,
+    mouthTick: 0,
+    ghosts: [],
+    reset() {
+      this.stage = 1;
+      this.lives = 3;
+      this.ghostKills = 0;
+      this.initMaze();
+    },
+    initMaze() {
+      this.map = [];
+      this.dotsLeft = 0;
+      for (let r = 0; r < PH; r++) {
+        const row = [];
+        for (let c = 0; c < PW; c++) {
+          const v = Number(PAC_TEMPLATE[r][c]);
+          row.push(v);
+          if (v === 0 || v === 2) this.dotsLeft++;
+        }
+        this.map.push(row);
+      }
+      this.resetPositions();
+    },
+    resetPositions() {
+      this.px = 9;
+      this.py = 11;
+      this.dir = { x: -1, y: 0 };
+      this.nextDir = { x: -1, y: 0 };
+      this.stepAccum = 0;
+      this.ghostAccum = 0;
+      this.frightMs = 0;
+      this.chainKills = 0;
+      this.ghosts = [
+        { x: 9, y: 7, dx: 1, dy: 0, color: '#ff2a85', homeX: 8, homeY: 9 },
+        { x: 8, y: 9, dx: 0, dy: -1, color: '#00f5d4', homeX: 9, homeY: 9 },
+        { x: 10, y: 9, dx: 0, dy: -1, color: '#c77dff', homeX: 10, homeY: 9 },
+      ];
+    },
+    wrapX(x) {
+      if (x < 0) return PW - 1;
+      if (x >= PW) return 0;
+      return x;
+    },
+    canWalk(x, y) {
+      if (y < 0 || y >= PH) return false;
+      const wx = this.wrapX(x);
+      return this.map[y][wx] !== 1;
+    },
+    setDir(dx, dy) {
+      this.nextDir = { x: dx, y: dy };
+    },
+    checkCollisions() {
+      for (const g of this.ghosts) {
+        if (g.x === this.px && g.y === this.py) {
+          if (this.frightMs > 0) {
+            this.chainKills++;
+            this.ghostKills++;
+            const bonus = 200 * Math.min(8, 1 << (this.chainKills - 1));
+            addScore(bonus, POX + g.x * PC + PC / 2, POY + g.y * PC, 'HUNT');
+            spawnParticles(POX + g.x * PC + PC / 2, POY + g.y * PC + PC / 2, '#00f5d4', 18);
+            playPowerUpSound();
+            g.x = 9; g.y = 9; g.dx = 0; g.dy = -1;
+          } else {
+            this.lives--;
+            triggerShake(6, 200);
+            beep(180, 0.22, 'sawtooth', 0.1, 75);
+            spawnParticles(POX + this.px * PC + PC / 2, POY + this.py * PC + PC / 2, '#fee440', 20);
+            if (this.lives <= 0) {
+              onGameOver();
+            } else {
+              this.resetPositions();
+              if (state === 'playing') syncHud();
+            }
+            return;
+          }
+        }
+      }
+    },
+    stepPlayer() {
+      if (this.canWalk(this.px + this.nextDir.x, this.py + this.nextDir.y)) {
+        this.dir = { x: this.nextDir.x, y: this.nextDir.y };
+      }
+      if (this.canWalk(this.px + this.dir.x, this.py + this.dir.y)) {
+        this.px = this.wrapX(this.px + this.dir.x);
+        this.py += this.dir.y;
+        this.mouthTick++;
+      }
+      const tile = this.map[this.py][this.px];
+      if (tile === 0) {
+        this.map[this.py][this.px] = 3;
+        this.dotsLeft--;
+        addScore(10);
+        beep(480 + (this.dotsLeft % 2) * 80, 0.03, 'triangle', 0.04);
+      } else if (tile === 2) {
+        this.map[this.py][this.px] = 3;
+        this.dotsLeft--;
+        this.frightMs = Math.max(3500, 7000 - (this.stage - 1) * 800);
+        this.chainKills = 0;
+        addScore(50, POX + this.px * PC + PC / 2, POY + this.py * PC, 'POWER!');
+        playPowerUpSound();
+        if (state === 'playing') syncHud();
+      }
+      this.checkCollisions();
+      if (this.dotsLeft <= 0 && (state === 'playing' || state === 'idle' || state === 'replay')) {
+        this.stage++;
+        addScore(300, canvas.width / 2, canvas.height / 2, `STAGE ${this.stage}`);
+        playPowerUpSound();
+        this.initMaze();
+      }
+    },
+    stepGhosts() {
+      const dirs = [{ x: 0, y: -1 }, { x: 0, y: 1 }, { x: -1, y: 0 }, { x: 1, y: 0 }];
+      for (let gi = 0; gi < this.ghosts.length; gi++) {
+        const g = this.ghosts[gi];
+        if (g.y === 9 && g.x >= 8 && g.x <= 10) {
+          if (g.x < 9) { g.x++; continue; }
+          if (g.x > 9) { g.x--; continue; }
+          g.y = 8; g.dx = 0; g.dy = -1; continue;
+        }
+        if (g.y === 8 && g.x === 9) {
+          g.y = 7; g.dx = gi % 2 === 0 ? -1 : 1; g.dy = 0; continue;
+        }
+        const valid = dirs.filter((d) => {
+          if (d.x === -g.dx && d.y === -g.dy) return false;
+          const nx = this.wrapX(g.x + d.x), ny = g.y + d.y;
+          if (ny === 8 && nx === 9 && d.y === 1) return false;
+          return this.canWalk(nx, ny);
+        });
+        const choices = valid.length ? valid : dirs.filter((d) => this.canWalk(g.x + d.x, g.y + d.y));
+        if (!choices.length) continue;
+        let pick = choices[0];
+        if (this.frightMs > 0) {
+          choices.sort((a, b) => {
+            const da = Math.abs(this.wrapX(g.x + a.x) - this.px) + Math.abs((g.y + a.y) - this.py);
+            const db = Math.abs(this.wrapX(g.x + b.x) - this.px) + Math.abs((g.y + b.y) - this.py);
+            return db - da;
+          });
+          pick = Math.random() < 0.75 ? choices[0] : choices[Math.floor(Math.random() * choices.length)];
+        } else {
+          const tx = gi === 1 ? this.px + this.dir.x * 3 : this.px;
+          const ty = gi === 1 ? this.py + this.dir.y * 3 : this.py;
+          choices.sort((a, b) => {
+            const da = Math.abs(this.wrapX(g.x + a.x) - tx) + Math.abs((g.y + a.y) - ty);
+            const db = Math.abs(this.wrapX(g.x + b.x) - tx) + Math.abs((g.y + b.y) - ty);
+            return da - db;
+          });
+          const chaseProb = gi === 2 ? 0.55 : 0.82;
+          pick = Math.random() < chaseProb ? choices[0] : choices[Math.floor(Math.random() * choices.length)];
+        }
+        g.dx = pick.x; g.dy = pick.y;
+        g.x = this.wrapX(g.x + g.dx);
+        g.y += g.dy;
+      }
+      this.checkCollisions();
+    },
+    step(dt) {
+      if (this.frightMs > 0) {
+        this.frightMs = Math.max(0, this.frightMs - dt);
+        if (this.frightMs === 0 && state === 'playing') syncHud();
+      }
+      const pInterval = 145;
+      const gInterval = this.frightMs > 0 ? 235 : Math.max(135, 195 - (this.stage - 1) * 14);
+      this.stepAccum += dt;
+      if (this.stepAccum >= pInterval) {
+        this.stepAccum -= pInterval;
+        this.stepPlayer();
+      }
+      this.ghostAccum += dt;
+      if (this.ghostAccum >= gInterval) {
+        this.ghostAccum -= gInterval;
+        this.stepGhosts();
+      }
+    },
+    draw() {
+      ctx.save();
+      const pulsePhase = performance.now() / 220;
+      for (let r = 0; r < PH; r++) {
+        for (let c = 0; c < PW; c++) {
+          const x = POX + c * PC, y = POY + r * PC;
+          const v = this.map[r][c];
+          if (v === 1) {
+            ctx.fillStyle = 'rgba(18, 28, 66, 0.92)';
+            ctx.fillRect(x + 2, y + 2, PC - 4, PC - 4);
+            ctx.strokeStyle = '#3a66ff';
+            ctx.lineWidth = 1.5;
+            ctx.strokeRect(x + 2.5, y + 2.5, PC - 5, PC - 5);
+          } else if (v === 0) {
+            ctx.fillStyle = '#ffd166';
+            ctx.fillRect(x + PC / 2 - 2, y + PC / 2 - 2, 4, 4);
+          } else if (v === 2) {
+            const rad = 5 + Math.sin(pulsePhase) * 1.6;
+            ctx.fillStyle = '#00f5d4';
+            ctx.shadowColor = '#00f5d4';
+            ctx.shadowBlur = 10;
+            ctx.beginPath();
+            ctx.arc(x + PC / 2, y + PC / 2, rad, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.shadowBlur = 0;
+          }
+        }
+      }
+
+      const px = POX + this.px * PC + PC / 2;
+      const py = POY + this.py * PC + PC / 2;
+      let baseAng = 0;
+      if (this.dir.x === -1) baseAng = Math.PI;
+      else if (this.dir.y === -1) baseAng = -Math.PI / 2;
+      else if (this.dir.y === 1) baseAng = Math.PI / 2;
+      const mouth = (this.mouthTick % 2 === 0) ? 0.26 * Math.PI : 0.06 * Math.PI;
+      ctx.fillStyle = '#fee440';
+      ctx.shadowColor = '#fee440';
+      ctx.shadowBlur = 10;
+      ctx.beginPath();
+      ctx.moveTo(px, py);
+      ctx.arc(px, py, PC * 0.42, baseAng + mouth, baseAng + Math.PI * 2 - mouth);
+      ctx.closePath();
+      ctx.fill();
+      ctx.shadowBlur = 0;
+
+      for (const g of this.ghosts) {
+        const gx = POX + g.x * PC + PC / 2;
+        const gy = POY + g.y * PC + PC / 2;
+        const r = PC * 0.42;
+        const isBlink = this.frightMs > 0 && this.frightMs < 1600 && Math.floor(performance.now() / 160) % 2 === 0;
+        const col = this.frightMs > 0 ? (isBlink ? '#ffffff' : '#1d7bff') : g.color;
+        ctx.fillStyle = col;
+        ctx.shadowColor = col;
+        ctx.shadowBlur = 9;
+        ctx.beginPath();
+        ctx.arc(gx, gy - 2, r, Math.PI, 0);
+        ctx.lineTo(gx + r, gy + r);
+        ctx.lineTo(gx + r * 0.35, gy + r * 0.65);
+        ctx.lineTo(gx, gy + r);
+        ctx.lineTo(gx - r * 0.35, gy + r * 0.65);
+        ctx.lineTo(gx - r, gy + r);
+        ctx.closePath();
+        ctx.fill();
+        ctx.shadowBlur = 0;
+        ctx.fillStyle = '#fff';
+        ctx.fillRect(gx - 5 + g.dx * 2, gy - 5 + g.dy * 2, 3, 4);
+        ctx.fillRect(gx + 2 + g.dx * 2, gy - 5 + g.dy * 2, 3, 4);
+      }
+      ctx.restore();
+    },
+  };
+
   // ──────────────────── 游戏切换与控制 ────────────────────
   function switchGame(name) {
     activeGame = name;
@@ -1607,8 +2223,9 @@
       t.classList.toggle('active', on);
       t.setAttribute('aria-selected', on ? 'true' : 'false');
     });
-    snakePad.classList.toggle('hidden', name !== 'snake' && name !== 'runner');
-    breakoutPad.classList.toggle('hidden', name === 'snake' || name === 'runner');
+    const useDpad = ['snake', 'runner', 'tetris', 'pacman'].includes(name);
+    snakePad.classList.toggle('hidden', !useDpad);
+    breakoutPad.classList.toggle('hidden', useDpad);
     if (actionPadBtn) {
       actionPadBtn.textContent = name === 'invaders' ? '🔥 开火' : '● 发球';
     }
@@ -1625,6 +2242,8 @@
     if (activeGame === 'snake') snake.reset();
     else if (activeGame === 'breakout') breakout.reset();
     else if (activeGame === 'invaders') invaders.reset();
+    else if (activeGame === 'tetris') tetris.reset();
+    else if (activeGame === 'pacman') pacman.reset();
     else runner.reset();
     syncHud();
     if (autoStart) {
@@ -1640,6 +2259,10 @@
         showOverlay('CYBER BREAKOUT', '移动能量挡板反弹彗星光球，捕获掉落强化胶囊，击碎全部霓虹砖块！');
       } else if (activeGame === 'invaders') {
         showOverlay('GALAXY INVADERS', '驾驶霓虹战机迎击外星舰队，拾取升级核心或借以太能量场解锁散射激光炮！');
+      } else if (activeGame === 'tetris') {
+        showOverlay('NEON TETRIS', '旋转拼接七色霓虹矩阵方块，校准虚线幽灵落点，激光硬降触发四行连消共振！');
+      } else if (activeGame === 'pacman') {
+        showOverlay('CYBER PAC-MAZE', '穿梭对称霓虹迷宫与左右折跃门，吞下四角能量核心反噬追击的赛博幽灵！');
       } else {
         showOverlay('CYBER RUNNER', '驾驭量子悬浮战车疾驰霓虹地平线，二段跳与相位冲刺粉碎激光障壁！');
       }
@@ -1706,6 +2329,8 @@
     if (k === '2') { switchGame('breakout'); return; }
     if (k === '3') { switchGame('invaders'); return; }
     if (k === '4') { switchGame('runner'); return; }
+    if (k === '5') { switchGame('tetris'); return; }
+    if (k === '6') { switchGame('pacman'); return; }
     if (k === 'b') { toggleBgm(); return; }
     if (k === 'f') { toggleFullscreen(); return; }
     if (k === 'm') { muted = !muted; soundBtn.textContent = muted ? '🔇' : '🔊'; return; }
@@ -1723,6 +2348,7 @@
       if (activeGame === 'breakout' && breakout.ball.stuck && state === 'playing') { breakout.launch(); recordPlayerAction('launch'); return; }
       if (activeGame === 'invaders' && state === 'playing') { invaders.ship.firing = true; invaders.fire(); recordPlayerAction('fire'); return; }
       if (activeGame === 'runner' && state === 'playing') { runner.jump(); recordPlayerAction('jump'); return; }
+      if (activeGame === 'tetris' && state === 'playing') { tetris.hardDrop(); recordPlayerAction('drop'); return; }
       togglePause();
       return;
     }
@@ -1738,6 +2364,16 @@
       if (e.key === 'ArrowLeft' || k === 'a') { invaders.ship.moveLeft = true; recordPlayerAction('left'); }
       if (e.key === 'ArrowRight' || k === 'd') { invaders.ship.moveRight = true; recordPlayerAction('right'); }
       if (e.key === 'ArrowUp' || k === 'w') { e.preventDefault(); invaders.ship.firing = true; invaders.fire(); recordPlayerAction('fire'); }
+    } else if (activeGame === 'tetris') {
+      if (e.key === 'ArrowLeft' || k === 'a') { e.preventDefault(); tetris.move(-1); recordPlayerAction('left'); }
+      else if (e.key === 'ArrowRight' || k === 'd') { e.preventDefault(); tetris.move(1); recordPlayerAction('right'); }
+      else if (e.key === 'ArrowUp' || k === 'w') { e.preventDefault(); tetris.rotate(); recordPlayerAction('rotate'); }
+      else if (e.key === 'ArrowDown' || k === 's') { e.preventDefault(); tetris.softDrop(); recordPlayerAction('down'); }
+    } else if (activeGame === 'pacman') {
+      if (e.key === 'ArrowUp' || k === 'w') { e.preventDefault(); pacman.setDir(0, -1); recordPlayerAction('up'); }
+      else if (e.key === 'ArrowDown' || k === 's') { e.preventDefault(); pacman.setDir(0, 1); recordPlayerAction('down'); }
+      else if (e.key === 'ArrowLeft' || k === 'a') { e.preventDefault(); pacman.setDir(-1, 0); recordPlayerAction('left'); }
+      else if (e.key === 'ArrowRight' || k === 'd') { e.preventDefault(); pacman.setDir(1, 0); recordPlayerAction('right'); }
     } else {
       if (e.key === 'ArrowUp' || k === 'w') { e.preventDefault(); runner.jump(); recordPlayerAction('jump'); }
       else if (e.key === 'ArrowRight' || k === 'd') { e.preventDefault(); runner.dash(); recordPlayerAction('dash'); }
@@ -1778,6 +2414,7 @@
     if (activeGame === 'breakout') breakout.launch();
     else if (activeGame === 'invaders') { invaders.ship.firing = true; invaders.fire(); }
     else if (activeGame === 'runner') runner.jump();
+    else if (activeGame === 'tetris') { tetris.rotate(); recordPlayerAction('rotate'); }
   });
   window.addEventListener('mouseup', () => {
     invaders.ship.firing = false;
@@ -1791,6 +2428,20 @@
         if (d === 'up') runner.jump();
         if (d === 'right') runner.dash();
         if (d === 'down') { runner.slam(true); setTimeout(() => runner.slam(false), 260); }
+        return;
+      }
+      if (activeGame === 'tetris') {
+        if (d === 'up') { tetris.rotate(); recordPlayerAction('rotate'); }
+        if (d === 'left') { tetris.move(-1); recordPlayerAction('left'); }
+        if (d === 'right') { tetris.move(1); recordPlayerAction('right'); }
+        if (d === 'down') { tetris.hardDrop(); recordPlayerAction('drop'); }
+        return;
+      }
+      if (activeGame === 'pacman') {
+        if (d === 'up') { pacman.setDir(0, -1); recordPlayerAction('up'); }
+        if (d === 'down') { pacman.setDir(0, 1); recordPlayerAction('down'); }
+        if (d === 'left') { pacman.setDir(-1, 0); recordPlayerAction('left'); }
+        if (d === 'right') { pacman.setDir(1, 0); recordPlayerAction('right'); }
         return;
       }
       if (d === 'up') snake.setDir(0, -1);
@@ -1863,6 +2514,69 @@
         else if (invaders.ship.x > target.x + 6) invaders.ship.x = Math.max(24, invaders.ship.x - 3.8);
       }
       invaders.fire();
+    } else if (activeGame === 'tetris') {
+      if (!tetris.cur) return;
+      tetris.aiAccum = (tetris.aiAccum || 0) + 1;
+      if (tetris.aiAccum % 9 !== 0) return;
+      if (!tetris.aiPlan) {
+        let bestScore = -1e9, bestRot = 0, bestX = tetris.cur.x;
+        let testMat = tetris.cur.m.map((r) => r.slice());
+        for (let rot = 0; rot < 4; rot++) {
+          for (let tx = -2; tx < TW; tx++) {
+            if (tetris.collides(testMat, tx, 0)) continue;
+            let ty = 0;
+            while (!tetris.collides(testMat, tx, ty + 1)) ty++;
+            const sim = tetris.grid.map((r) => r.slice());
+            for (let r = 0; r < testMat.length; r++) {
+              for (let c = 0; c < testMat[r].length; c++) {
+                if (testMat[r][c] && ty + r >= 0 && ty + r < TH) sim[ty + r][tx + c] = '#fff';
+              }
+            }
+            let linesCleared = 0, holes = 0, aggH = 0;
+            for (let r = 0; r < TH; r++) if (sim[r].every(Boolean)) linesCleared++;
+            for (let c = 0; c < TW; c++) {
+              let seen = false;
+              for (let r = 0; r < TH; r++) {
+                if (sim[r][c]) { if (!seen) { aggH += TH - r; seen = true; } }
+                else if (seen) holes++;
+              }
+            }
+            const val = linesCleared * 45 - holes * 18 - aggH * 1.4;
+            if (val > bestScore) { bestScore = val; bestRot = rot; bestX = tx; }
+          }
+          testMat = rotMatCW(testMat);
+        }
+        tetris.aiPlan = { rotLeft: bestRot, targetX: bestX };
+      }
+      if (tetris.aiPlan.rotLeft > 0) {
+        tetris.rotate();
+        tetris.aiPlan.rotLeft--;
+      } else if (tetris.cur.x < tetris.aiPlan.targetX && tetris.move(1)) {
+        // 逐步右移就位
+      } else if (tetris.cur.x > tetris.aiPlan.targetX && tetris.move(-1)) {
+        // 逐步左移就位
+      } else {
+        tetris.hardDrop();
+      }
+    } else if (activeGame === 'pacman') {
+      const dirs = [{ x: 0, y: -1 }, { x: 0, y: 1 }, { x: -1, y: 0 }, { x: 1, y: 0 }];
+      let best = null, bestVal = -1e9;
+      for (const d of dirs) {
+        const nx = pacman.wrapX(pacman.px + d.x), ny = pacman.py + d.y;
+        if (!pacman.canWalk(nx, ny)) continue;
+        let val = (d.x === -pacman.dir.x && d.y === -pacman.dir.y) ? -8 : 0;
+        const tile = pacman.map[ny][nx];
+        if (tile === 2) val += 40;
+        else if (tile === 0) val += 14;
+        for (const g of pacman.ghosts) {
+          const dist = Math.abs(g.x - nx) + Math.abs(g.y - ny);
+          if (pacman.frightMs > 0) val += Math.max(0, 12 - dist) * 4;
+          else if (dist <= 4) val -= (5 - dist) * 35;
+        }
+        val += Math.random() * 2;
+        if (val > bestVal) { bestVal = val; best = d; }
+      }
+      if (best) pacman.setDir(best.x, best.y);
     } else {
       const p = runner.player;
       let dangerNear = false;
@@ -1924,7 +2638,7 @@
 
     if (justPressed(9)) { togglePause(); return; }
     if (justPressed(8)) {
-      const order = ['snake', 'breakout', 'invaders', 'runner'];
+      const order = ['snake', 'breakout', 'invaders', 'runner', 'tetris', 'pacman'];
       switchGame(order[(order.indexOf(activeGame) + 1) % order.length]);
       return;
     }
@@ -1934,9 +2648,11 @@
       if (activeGame === 'breakout') breakout.launch();
       else if (activeGame === 'invaders') invaders.fire();
       else if (activeGame === 'runner') runner.jump();
+      else if (activeGame === 'tetris') tetris.rotate();
     }
     if (justPressed(1) || justPressed(5)) {
       if (activeGame === 'runner' && state === 'playing') runner.dash();
+      else if (activeGame === 'tetris' && state === 'playing') tetris.hardDrop();
     }
 
     if (state !== 'playing') return;
@@ -1952,6 +2668,16 @@
       if (left) invaders.ship.x = Math.max(24, invaders.ship.x - 5.2);
       if (right) invaders.ship.x = Math.min(canvas.width - 24, invaders.ship.x + 5.2);
       if (pressed(0)) invaders.fire();
+    } else if (activeGame === 'tetris') {
+      if (justPressed(14)) tetris.move(-1);
+      if (justPressed(15)) tetris.move(1);
+      if (justPressed(12)) tetris.rotate();
+      if (down) tetris.softDrop();
+    } else if (activeGame === 'pacman') {
+      if (up) pacman.setDir(0, -1);
+      else if (down) pacman.setDir(0, 1);
+      else if (left) pacman.setDir(-1, 0);
+      else if (right) pacman.setDir(1, 0);
     } else if (activeGame === 'runner') {
       runner.slam(down);
     }
@@ -1982,12 +2708,16 @@
       if (activeGame === 'snake') snake.step(dt);
       else if (activeGame === 'breakout') breakout.step();
       else if (activeGame === 'invaders') invaders.step();
+      else if (activeGame === 'tetris') tetris.step(dt);
+      else if (activeGame === 'pacman') pacman.step(dt);
       else runner.step();
     }
 
     if (activeGame === 'snake') snake.draw();
     else if (activeGame === 'breakout') breakout.draw();
     else if (activeGame === 'invaders') invaders.draw();
+    else if (activeGame === 'tetris') tetris.draw();
+    else if (activeGame === 'pacman') pacman.draw();
     else runner.draw();
 
     if (state === 'idle' && Math.floor(now / 650) % 2 === 0) {
@@ -2021,7 +2751,11 @@
         ? snake.body[0]
         : (activeGame === 'breakout'
           ? { x: Math.round(breakout.paddle.x), y: Math.round(breakout.ball.y) }
-          : { x: Math.round(invaders.ship.x), w: invaders.wave });
+          : (activeGame === 'tetris'
+            ? { x: tetris.cur ? tetris.cur.x : 4, w: tetris.level }
+            : (activeGame === 'pacman'
+              ? { x: pacman.px, y: pacman.py, w: pacman.stage }
+              : { x: Math.round(invaders.ship.x), w: invaders.wave })));
       sendTelemetryFrame('tick', pos);
     }
   }, 4000);

@@ -643,6 +643,7 @@ setInterval(() => {}, 10000);
     assert.ok(r1.headers['permissions-policy'] && r1.headers['permissions-policy'].includes('camera=()'));
     const html = zlib.gunzipSync(r1.body).toString('utf8');
     assert.ok(html.includes('NEON PIXEL') && html.includes('name="arcade-build"'));
+    assert.ok(html.includes('data-game="tetris"') && html.includes('data-game="pacman"'));
     const r2 = await httpReq('/', { headers: { 'If-None-Match': r1.headers.etag } });
     assert.strictEqual(r2.status, 304);
     assert.strictEqual(r2.body.length, 0);
@@ -669,7 +670,14 @@ setInterval(() => {}, 10000);
     assert.strictEqual(st.status, 200);
     assert.strictEqual(st.headers['x-padding'], undefined);
     const pulseObj = JSON.parse(st.body.toString('utf8'));
-    assert.ok(pulseObj.pulse && pulseObj.leaderboard && Array.isArray(pulseObj.leaderboard.invaders) && Array.isArray(pulseObj.leaderboard.runner));
+    assert.ok(
+      pulseObj.pulse &&
+      pulseObj.leaderboard &&
+      Array.isArray(pulseObj.leaderboard.invaders) &&
+      Array.isArray(pulseObj.leaderboard.runner) &&
+      Array.isArray(pulseObj.leaderboard.tetris) &&
+      Array.isArray(pulseObj.leaderboard.pacman)
+    );
     assert.ok(typeof pulseObj.pulse.stageSeed === 'number' && Array.isArray(pulseObj.pulse.lanes));
     // 验证公开状态接口与底层传输流量/边缘连接状态物理脱钩（无 WARP-LOCKED 状态词，且不反射前面 >1MB 测试流量）
     assert.notStrictEqual(pulseObj.pulse.phase, 'WARP-LOCKED');
@@ -738,13 +746,26 @@ setInterval(() => {}, 10000);
     const repList = await httpReq('/api/v1/replays');
     assert.strictEqual(repList.status, 200);
     const repListObj = JSON.parse(repList.body.toString('utf8'));
-    assert.ok(repListObj.ok && Array.isArray(repListObj.replays) && repListObj.replays.length >= 4);
+    assert.ok(repListObj.ok && Array.isArray(repListObj.replays) && repListObj.replays.length >= 6);
 
     const demoRep = await httpReq('/api/v1/replays/demo-runner-01');
     assert.strictEqual(demoRep.status, 200);
     const demoRepObj = JSON.parse(demoRep.body.toString('utf8'));
     assert.ok(demoRepObj.ok && demoRepObj.replay && demoRepObj.replay.game === 'runner' && demoRepObj.replay.name === 'SYN');
     assert.ok(Array.isArray(demoRepObj.replay.actions) && demoRepObj.replay.actions.length >= 5);
+
+    for (const [repId, gameKey] of [['demo-tetris-01', 'tetris'], ['demo-pacman-01', 'pacman']]) {
+      const rDemo = await httpReq(`/api/v1/replays/${repId}`);
+      assert.strictEqual(rDemo.status, 200);
+      const rDemoObj = JSON.parse(rDemo.body.toString('utf8'));
+      assert.ok(rDemoObj.ok && rDemoObj.replay && rDemoObj.replay.game === gameKey);
+      const srNew = await httpReq('/api/v1/score', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': '198.51.100.150' },
+        body: JSON.stringify({ game: gameKey, name: 'ARC', score: 1750 }),
+      });
+      assert.strictEqual(srNew.status, 200);
+    }
 
     const rep404 = await httpReq('/api/v1/replays/non-existent-rep');
     assert.strictEqual(rep404.status, 404);
@@ -1177,9 +1198,17 @@ setInterval(() => {}, 10000);
     const gitignoreText = fs.readFileSync(path.join(rootDir, '.gitignore'), 'utf8');
     const dockerignoreText = fs.readFileSync(path.join(rootDir, '.dockerignore'), 'utf8');
     const dockerfileText = fs.readFileSync(path.join(rootDir, 'Dockerfile'), 'utf8');
+    const envExampleText = fs.readFileSync(path.join(rootDir, '.env.example'), 'utf8');
+    const composeText = fs.readFileSync(path.join(rootDir, 'docker-compose.yml'), 'utf8');
     assert.ok(gitignoreText.includes('svc-*') && gitignoreText.includes('*.sha256'));
     assert.ok(dockerignoreText.includes('svc-*') && dockerignoreText.includes('*.sha256'));
     assert.strictEqual(dockerfileText.includes('org.opencontainers.image.source'), false);
+    assert.ok(envExampleText.includes('LISTEN=0.0.0.0') && !envExampleText.includes('LISTEN_IP'));
+    assert.ok(composeText.includes('${LISTEN:-0.0.0.0}') && !composeText.includes('LISTEN_IP'));
+    const prevListen = CFG.listen;
+    CFG.listen = 'invalid-host';
+    assert.ok(checkConfig().some((m) => m.includes('LISTEN')));
+    CFG.listen = prevListen;
   });
 
   await run('graceful SIGTERM & score flush on exit', async () => {
@@ -1188,6 +1217,8 @@ setInterval(() => {}, 10000);
     assert.strictEqual(code, 0);
     const saved = JSON.parse(fs.readFileSync(path.join(tmpState, 'arcade-scores.json'), 'utf8'));
     assert.strictEqual(saved.snake[0].score, 505);
+    assert.strictEqual(saved.tetris[0].score, 1750);
+    assert.strictEqual(saved.pacman[0].score, 1750);
   });
 
   for (const r of results) console.log(r.join('  '));

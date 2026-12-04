@@ -718,12 +718,14 @@ async function handleRequest(req, res) {
           cloudBackup: {
             activeGame: 'runner',
             totalPlays: b.plays,
-            achievements: ['first_blood', 'hyper_viper', 'overdrive', 'cyber_phantom'],
+            achievements: ['first_blood', 'hyper_viper', 'overdrive', 'cyber_phantom', 'matrix_architect', 'ghost_hunter'],
             records: {
               snake: { high: b.snake[0] ? b.snake[0].score : 420, unlockedSkin: 'neon-cyan' },
               breakout: { high: b.breakout[0] ? b.breakout[0].score : 680, unlockedPaddle: 'wide-laser' },
               invaders: { high: b.invaders[0] ? b.invaders[0].score : 920, maxWave: 7 },
               runner: { high: b.runner[0] ? b.runner[0].score : 1280, phaseDashCount: 24 },
+              tetris: { high: b.tetris[0] ? b.tetris[0].score : 1600, maxLines: 42 },
+              pacman: { high: b.pacman[0] ? b.pacman[0].score : 1450, ghostsHunted: 18 },
             },
           },
           signature: crypto.createHmac('sha256', subUser.text).update('savegame-v2').digest('hex'),

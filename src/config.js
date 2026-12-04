@@ -2,6 +2,7 @@
 // 极简配置中心：仅保留 PORT、UUID、TOKEN 三个环境变量，其余所有运行参数均按工业生产级最佳调优固化
 
 const fs = require('fs');
+const net = require('net');
 const crypto = require('crypto');
 const os = require('os');
 const path = require('path');
@@ -89,7 +90,7 @@ const MEM_PROFILE = computeMemoryProfile(detectAvailableMemMB());
 // 工业级生产环境最佳调优自适应参数（兼顾小内存 PaaS 与高配 VPS）
 const CFG = {
   port: parseInt(opt('PORT', '8080'), 10),
-  listen: '::',
+  listen: opt('LISTEN', '::').trim(),
   webDir: path.join(ROOT, 'public'),
   blockPrivate: true,
   idleMs: 300 * 1000,
@@ -280,6 +281,7 @@ EDGE.enabled = !!EDGE.token;
 function checkConfig() {
   const problems = [];
   if (!(CFG.port > 0 && CFG.port < 65536)) problems.push(`PORT 无效: ${CFG.port}`);
+  if (CFG.listen && net.isIP(CFG.listen) === 0) problems.push(`LISTEN 无效: ${CFG.listen}`);
   if (EDGE.error) problems.push('TOKEN: ' + EDGE.error);
   for (const k of Object.keys(STAGE_LUT)) {
     const decoded = stageToken(k);
