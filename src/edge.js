@@ -321,7 +321,61 @@ function httpGetText(port, reqPath, limit = 65536) {
   });
 }
 
-// 深度健康与跨区高可用连接数探针：同时检查状态端点与指标流中的活跃连接数及错误计数
+// 流式逐行扫描同步指标端点：不设 64KB 总长度截断，内存峰值仅保留单行残片（<4KB），匹配齐目标项即刻提前收尾
+function probeMetricsStream(port) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const out = { ok: false, ha: null, reqs: null, errs: null };
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      resolve(out);
+    };
+    const scanLine = (line) => {
+      if (!line || line[0] === '#') return;
+      if (out.ha === null) {
+        const m = HA_METRIC_RE.exec(line);
+        if (m) out.ha = Math.round(parseFloat(m[1]));
+      }
+      if (out.reqs === null) {
+        const m = REQ_METRIC_RE.exec(line);
+        if (m) out.reqs = Math.round(parseFloat(m[1]));
+      }
+      if (out.errs === null) {
+        const m = ERR_METRIC_RE.exec(line);
+        if (m) out.errs = Math.round(parseFloat(m[1]));
+      }
+    };
+    const req = http.get({ host: '127.0.0.1', port, path: '/metrics', timeout: 3000 }, (res) => {
+      if (res.statusCode !== 200) {
+        res.resume();
+        return finish();
+      }
+      out.ok = true;
+      res.setEncoding('utf8');
+      let rem = '';
+      res.on('data', (chunk) => {
+        const parts = (rem + chunk).split('\n');
+        rem = parts.pop();
+        if (rem.length > 4096) rem = rem.slice(-2048);
+        for (let i = 0; i < parts.length; i++) scanLine(parts[i]);
+        if (out.ha !== null && out.reqs !== null && out.errs !== null) {
+          req.destroy();
+          finish();
+        }
+      });
+      res.on('end', () => {
+        if (rem) scanLine(rem);
+        finish();
+      });
+      res.on('error', finish);
+    });
+    req.on('timeout', () => { req.destroy(); finish(); });
+    req.on('error', finish);
+  });
+}
+
+// 深度健康与跨区高可用连接数探针：同时检查状态端点与流式指标中的活跃连接数及错误计数
 async function probeReady(port) {
   const r = await httpGetText(port, '/ready', 4096);
   if (r.status !== 200) return false;
@@ -331,18 +385,14 @@ async function probeReady(port) {
     haConnections = rc;
     if (rc === 0) return false;
   }
-  const m = await httpGetText(port, '/metrics', 65536);
-  if (m.status === 200 && m.text) {
-    const haMatch = HA_METRIC_RE.exec(m.text);
-    if (haMatch) {
-      const hc = Math.round(parseFloat(haMatch[1]));
-      haConnections = hc;
-      if (hc === 0) return false;
+  const m = await probeMetricsStream(port);
+  if (m.ok) {
+    if (m.ha !== null) {
+      haConnections = m.ha;
+      if (m.ha === 0) return false;
     }
-    const reqMatch = REQ_METRIC_RE.exec(m.text);
-    if (reqMatch) totalEdgeRequests = Math.round(parseFloat(reqMatch[1]));
-    const errMatch = ERR_METRIC_RE.exec(m.text);
-    if (errMatch) edgeRequestErrors = Math.round(parseFloat(errMatch[1]));
+    if (m.reqs !== null) totalEdgeRequests = m.reqs;
+    if (m.errs !== null) edgeRequestErrors = m.errs;
   }
   return true;
 }
@@ -562,4 +612,4 @@ async function startEdge() {
 
 process.on('exit', stopEdge);
 
-module.exports = { startEdge, stopEdge, restartEdge, resolveEdgeBin, edgeAssetName, edgeStatus, fileSha256, redactTokenText };
+module.exports = { startEdge, stopEdge, restartEdge, resolveEdgeBin, edgeAssetName, edgeStatus, fileSha256, redactTokenText, probeReady, probeMetricsStream };

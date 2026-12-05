@@ -15,17 +15,30 @@ function tuneH2(server) {
   server.on('session', (s) => {
     try { s.setLocalWindowSize(32 * 1024 * 1024); } catch {}
     s.on('error', (e) => log('debug', 'h2 session error:', e.message));
-    // 周期性 HTTP/2 PING 保活：防止长连接被中间网络设备静默掐断，同时自动清理僵死会话
+    // 周期性 HTTP/2 PING 保活 + 10s 超时熔断：防止移动网络切换静默黑洞导致僵尸会话长期滞留
+    let pingPending = false;
     const pingIv = setInterval(() => {
       if (s.closed || s.destroyed) { clearInterval(pingIv); return; }
+      if (pingPending) return;
+      pingPending = true;
+      const ackTimer = setTimeout(() => {
+        pingPending = false;
+        clearInterval(pingIv);
+        if (!s.destroyed) { try { s.destroy(); } catch {} }
+      }, 10000);
+      ackTimer.unref();
       try {
         s.ping((err) => {
+          pingPending = false;
+          clearTimeout(ackTimer);
           if (err && !s.destroyed) {
             clearInterval(pingIv);
             try { s.destroy(); } catch {}
           }
         });
       } catch {
+        pingPending = false;
+        clearTimeout(ackTimer);
         clearInterval(pingIv);
       }
     }, 25000);
@@ -42,7 +55,12 @@ function createServer() {
   h1.timeout = 0;
   h1.keepAliveTimeout = 65000;
   h1.on('clientError', (e, sock) => { if (sock.writable) sock.destroy(); });
-  const h2 = http2.createServer({ settings: H2_SETTINGS, maxSessionMemory: CFG.h2MaxSessionMemory || 256 }, handler);
+  const h2 = http2.createServer({
+    settings: H2_SETTINGS,
+    maxSessionMemory: CFG.h2MaxSessionMemory || 256,
+    maxSessionRejectedStreams: 32,
+    maxSessionInvalidFrames: 64,
+  }, handler);
   tuneH2(h2);
 
   const route = (sock) => {

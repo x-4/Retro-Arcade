@@ -35,6 +35,7 @@ class Channel {
     this.dead = false;
     this.authFailed = false;
     this.onAuth = null;
+    this.cancelConnect = null;
     this.headerSent = false;
     this.remote = null;
     this.udp = null;
@@ -89,6 +90,23 @@ class Channel {
       return w1 && w2;
     }
     return this.down.write(chunk);
+  }
+
+  // 零拷贝双段帧写出：握手前 3 包仍走随机切分混淆，稳定期直接分写帧头与载荷交由底层 cork/uncork 聚合，消除大块内存拷贝
+  sendDownPair(headBuf, bodyBuf) {
+    if (this.dead) return false;
+    if (!bodyBuf || !bodyBuf.length) return this.sendDown(headBuf);
+    if (!this.headerSent || this.downCount < 3) {
+      return this.sendDown(Buffer.concat([headBuf, bodyBuf]));
+    }
+    this.touch();
+    const totalLen = headBuf.length + bodyBuf.length;
+    stats.down += totalLen;
+    mixStageSeed(totalLen, 1);
+    this.downCount++;
+    const w1 = this.down.write(headBuf);
+    const w2 = this.down.write(bodyBuf);
+    return w1 && w2;
   }
 
   async push(chunk) {
@@ -149,10 +167,12 @@ class Channel {
       log('debug', `${this.label} stream -> ${host}:${port}`);
       let sock;
       try {
-        sock = await connectTcp(host, port);
+        sock = await connectTcp(host, port, (fn) => { this.cancelConnect = fn; });
       } catch (e) {
+        this.cancelConnect = null;
         return this._fail(`stream connect ${host}:${port} failed: ${e.message}`);
       }
+      this.cancelConnect = null;
       if (this.dead) { sock.destroy(); return; }
       this.remote = sock;
       this.state = 'stream';
@@ -268,17 +288,24 @@ class Channel {
   _muxSend(id, status, option, udpSrc, payload) {
     const pLen = payload ? payload.length : 0;
     if (!udpSrc) {
-      const frame = Buffer.allocUnsafe(payload ? 8 + pLen : 6);
+      if (payload && pLen > 0) {
+        const hdr = Buffer.allocUnsafe(8);
+        hdr[0] = 0;
+        hdr[1] = 4;
+        hdr[2] = (id >> 8) & 0xff;
+        hdr[3] = id & 0xff;
+        hdr[4] = status;
+        hdr[5] = option;
+        hdr.writeUInt16BE(pLen, 6);
+        return this.sendDownPair(hdr, payload);
+      }
+      const frame = Buffer.allocUnsafe(6);
       frame[0] = 0;
       frame[1] = 4;
       frame[2] = (id >> 8) & 0xff;
       frame[3] = id & 0xff;
       frame[4] = status;
       frame[5] = option;
-      if (payload) {
-        frame.writeUInt16BE(pLen, 6);
-        payload.copy(frame, 8);
-      }
       return this.sendDown(frame);
     }
     const addrBuf = packEndpointMeta(udpSrc.host, udpSrc.port);
@@ -315,9 +342,10 @@ class Channel {
         if (data && data.length) s.udp.send(target.host, target.port, data).catch(() => {});
       } else if (network === 1) {
         const initLen = data && data.length ? data.length : 0;
-        s = { kind: 'stream', target, sock: null, queue: initLen ? [data] : [], queuedBytes: initLen, ready: false };
+        s = { kind: 'stream', target, sock: null, cancelConnect: null, queue: initLen ? [data] : [], queuedBytes: initLen, ready: false };
         this.mux.set(id, s);
-        connectTcp(target.host, target.port).then(async (sock) => {
+        connectTcp(target.host, target.port, (fn) => { s.cancelConnect = fn; }).then(async (sock) => {
+          s.cancelConnect = null;
           if (this.dead || this.mux.get(id) !== s) return sock.destroy();
           s.sock = sock;
           sock.on('data', (c) => {
@@ -343,6 +371,7 @@ class Channel {
           s.ready = true;
           if (s.ended && !sock.destroyed) sock.end();
         }).catch((e) => {
+          s.cancelConnect = null;
           log('debug', `${this.label} arena stream connect failed: ${e.message}`);
           if (this.mux.get(id) === s) { this._muxSend(id, 3, 2); this.mux.delete(id); }
         });
@@ -380,6 +409,7 @@ class Channel {
     const s = this.mux.get(id);
     if (!s) return;
     this.mux.delete(id);
+    if (s.cancelConnect) { const fn = s.cancelConnect; s.cancelConnect = null; fn(); }
     if (s.udp) s.udp.close();
     if (s.sock) s.sock.destroy();
     if (notify) this._muxSend(id, 3, 0);
@@ -400,6 +430,7 @@ class Channel {
     clearTimeout(this.headerTimer);
     clearTimeout(this.handshakeTimer);
     clearTimeout(this.uplinkGraceTimer);
+    if (this.cancelConnect) { const fn = this.cancelConnect; this.cancelConnect = null; fn(); }
     if (this.remote) this.remote.destroy();
     if (this.udp) this.udp.close();
     for (const id of [...this.mux.keys()]) this._muxClose(id, false);

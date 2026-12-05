@@ -12,6 +12,7 @@ const { log } = require('./log');
 class ChunkList {
   constructor() {
     this.chunks = [];
+    this.headIdx = 0;
     this.headOff = 0;
     this.length = 0;
   }
@@ -24,13 +25,14 @@ class ChunkList {
 
   clear() {
     this.chunks.length = 0;
+    this.headIdx = 0;
     this.headOff = 0;
     this.length = 0;
   }
 
   readUInt8(off = 0) {
     let idx = off + this.headOff;
-    for (let i = 0; i < this.chunks.length; i++) {
+    for (let i = this.headIdx; i < this.chunks.length; i++) {
       const c = this.chunks[i];
       if (idx < c.length) return c[idx];
       idx -= c.length;
@@ -39,8 +41,8 @@ class ChunkList {
   }
 
   readUInt16BE(off = 0) {
-    if (this.chunks.length > 0 && this.headOff + off + 2 <= this.chunks[0].length) {
-      return this.chunks[0].readUInt16BE(this.headOff + off);
+    if (this.headIdx < this.chunks.length && this.headOff + off + 2 <= this.chunks[this.headIdx].length) {
+      return this.chunks[this.headIdx].readUInt16BE(this.headOff + off);
     }
     return (this.readUInt8(off) << 8) | this.readUInt8(off + 1);
   }
@@ -49,13 +51,13 @@ class ChunkList {
   peek(n) {
     if (n <= 0 || this.length === 0) return Buffer.alloc(0);
     const len = Math.min(n, this.length);
-    const first = this.chunks[0];
+    const first = this.chunks[this.headIdx];
     if (first.length - this.headOff >= len) {
       return first.subarray(this.headOff, this.headOff + len);
     }
     const out = Buffer.allocUnsafe(len);
     let copied = 0;
-    let cIdx = 0;
+    let cIdx = this.headIdx;
     let cOff = this.headOff;
     while (copied < len && cIdx < this.chunks.length) {
       const c = this.chunks[cIdx];
@@ -69,7 +71,7 @@ class ChunkList {
     return out;
   }
 
-  // 消费前 n 个字节
+  // O(1) 游标推进消费前 n 个字节（满 32 块批量压缩一次数组，消除高频 shift 移位开销）
   consume(n) {
     if (n <= 0) return;
     if (n >= this.length) {
@@ -78,16 +80,21 @@ class ChunkList {
     }
     this.length -= n;
     let rem = n;
-    while (rem > 0 && this.chunks.length > 0) {
-      const first = this.chunks[0];
+    while (rem > 0 && this.headIdx < this.chunks.length) {
+      const first = this.chunks[this.headIdx];
       const avail = first.length - this.headOff;
       if (rem < avail) {
         this.headOff += rem;
-        return;
+        break;
       }
       rem -= avail;
-      this.chunks.shift();
+      this.chunks[this.headIdx] = null;
+      this.headIdx++;
       this.headOff = 0;
+    }
+    if (this.headIdx >= 32 && this.headIdx * 2 >= this.chunks.length) {
+      this.chunks = this.chunks.slice(this.headIdx);
+      this.headIdx = 0;
     }
   }
 
@@ -154,17 +161,29 @@ function isPrivateIP(ip) {
     const g = expandIPv6Groups(ip);
     if (!g) return true;
     if (g.slice(0, 7).every((x) => x === 0) && (g[7] === 0 || g[7] === 1)) return true;
+    // 旧式 IPv4 兼容地址 ::/96、IPv4 映射地址 ::ffff:0:0/96 与 SIIT 转换地址 ::ffff:0:0:0/96
+    if (g.slice(0, 6).every((x) => x === 0)) {
+      return isPrivateIPv4Parts(g[6] >> 8, g[6] & 0xff, g[7] >> 8, g[7] & 0xff);
+    }
     if (g.slice(0, 5).every((x) => x === 0) && g[5] === 0xffff) {
       return isPrivateIPv4Parts(g[6] >> 8, g[6] & 0xff, g[7] >> 8, g[7] & 0xff);
     }
-    if (g[0] === 0x0064 && g[1] === 0xff9b && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0) {
+    if (g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0xffff && g[5] === 0) {
       return isPrivateIPv4Parts(g[6] >> 8, g[6] & 0xff, g[7] >> 8, g[7] & 0xff);
+    }
+    if (g[0] === 0x0064 && g[1] === 0xff9b) {
+      if (g[2] === 1) return true;
+      if (g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0) {
+        return isPrivateIPv4Parts(g[6] >> 8, g[6] & 0xff, g[7] >> 8, g[7] & 0xff);
+      }
     }
     if (g[0] === 0x2002) {
       return isPrivateIPv4Parts(g[1] >> 8, g[1] & 0xff, g[2] >> 8, g[2] & 0xff);
     }
+    // Teredo 2001:0000::/32、文档段 2001:db8::/32 与 RFC 6666 黑洞段 100::/64
+    if (g[0] === 0x2001 && (g[1] === 0x0000 || g[1] === 0x0db8)) return true;
+    if (g[0] === 0x0100 && g[1] === 0 && g[2] === 0 && g[3] === 0) return true;
     if ((g[0] & 0xfe00) === 0xfc00 || (g[0] & 0xffc0) === 0xfe80 || (g[0] & 0xff00) === 0xff00) return true;
-    if (g[0] === 0x2001 && g[1] === 0x0db8) return true;
     return false;
   }
   return false;
@@ -187,6 +206,10 @@ function parseAddrPort(buf, off) {
     if (len === 0) return { error: 'empty domain' };
     if (buf.length < p + 1 + len) return null;
     host = buf.toString('utf8', p + 1, p + 1 + len);
+    if (host.length > 1 && host.endsWith('.')) host = host.slice(0, -1);
+    if (!host || !/^[A-Za-z0-9._-]+$/.test(host) || host.startsWith('.') || host.endsWith('.') || host.includes('..')) {
+      return { error: 'invalid domain' };
+    }
     p += 1 + len;
   } else if (type === 3) {
     if (buf.length < p + 16) return null;
@@ -444,6 +467,7 @@ function fetchDnsList(host, entry) {
     if (!Array.isArray(list) || list.length === 0) throw new Error('dns empty result for ' + host);
     const now = Date.now();
     entry.rawList = list;
+    entry.pubList = list.filter((a) => !isPrivateIP(a.address));
     entry.exp = now + DNS_SOFT_TTL_MS;
     entry.staleExp = now + DNS_STALE_TTL_MS;
     entry.refreshing = false;
@@ -464,9 +488,10 @@ function lookupAll(host) {
   const now = Date.now();
   const c = dnsCache.get(host);
   if (c) {
-    // 刷新 LRU 顺序
-    dnsCache.delete(host);
-    dnsCache.set(host, c);
+    if (dnsCache.size > (DNS_MAX_ENTRIES >> 1)) {
+      dnsCache.delete(host);
+      dnsCache.set(host, c);
+    }
     if (c.exp > now) {
       if (c.rawList) return Promise.resolve(interleaveAddresses(c.rawList, c.fastIp));
       return c.p;
@@ -482,6 +507,7 @@ function lookupAll(host) {
     staleExp: now + DNS_STALE_TTL_MS,
     p: null,
     rawList: null,
+    pubList: null,
     fastIp: prevFastIp,
     refreshing: false,
   };
@@ -490,13 +516,23 @@ function lookupAll(host) {
   return fetchDnsList(host, entry);
 }
 
+async function resolvePublicOrAll(host) {
+  const rawList = await lookupAll(host);
+  if (!CFG.blockPrivate) return { rawList, pubList: rawList };
+  const c = dnsCache.get(host);
+  if (c && c.rawList) {
+    if (!c.pubList) c.pubList = c.rawList.filter((a) => !isPrivateIP(a.address));
+    return { rawList, pubList: interleaveAddresses(c.pubList, c.fastIp) };
+  }
+  return { rawList, pubList: rawList.filter((a) => !isPrivateIP(a.address)) };
+}
+
 async function resolveHost(host) {
   if (net.isIP(host)) {
     if (CFG.blockPrivate && isPrivateIP(host)) throw new Error('blocked private address ' + host);
     return { address: host, family: net.isIP(host) };
   }
-  const rawList = await lookupAll(host);
-  const list = CFG.blockPrivate ? rawList.filter((a) => !isPrivateIP(a.address)) : rawList;
+  const { rawList, pubList: list } = await resolvePublicOrAll(host);
   if (list.length === 0) {
     if (rawList.length > 0) throw new Error('blocked private address ' + rawList[0].address);
     throw new Error('unable to resolve ' + host);
@@ -523,7 +559,7 @@ function isBlockedOutboundPort(port, isUdp = false) {
   return false;
 }
 
-async function connectTcp(host, port) {
+async function connectTcp(host, port, onCancelRegister) {
   if (isBlockedOutboundPort(port, false)) {
     throw new Error('blocked dangerous outbound port ' + port);
   }
@@ -537,8 +573,7 @@ async function connectTcp(host, port) {
     if (e) throw e;
     candidates = [{ address: host, family: net.isIP(host) }];
   } else {
-    const rawList = await lookupAll(host);
-    const pubList = CFG.blockPrivate ? rawList.filter((a) => !isPrivateIP(a.address)) : rawList;
+    const { rawList, pubList } = await resolvePublicOrAll(host);
     if (pubList.length === 0) {
       if (rawList.length > 0) throw new Error('blocked private address ' + rawList[0].address);
       throw new Error('unable to resolve ' + host);
@@ -565,6 +600,15 @@ async function connectTcp(host, port) {
       }
       sockets.clear();
     };
+
+    if (typeof onCancelRegister === 'function') {
+      onCancelRegister(() => {
+        if (settled) return;
+        settled = true;
+        cleanupAll(null);
+        reject(new Error('connect aborted'));
+      });
+    }
 
     const tryNext = () => {
       if (settled || nextIdx >= candidates.length) return;
@@ -631,6 +675,10 @@ class DatagramRelay {
     this.socks = {};
     this.closed = false;
     this.lastActive = Date.now();
+    this.cachedHost = '';
+    this.cachedAddr = '';
+    this.cachedFamily = 4;
+    this.cachedExp = 0;
   }
   _sock(family) {
     let s = this.socks[family];
@@ -650,14 +698,7 @@ class DatagramRelay {
     this.socks[family] = s;
     return s;
   }
-  async send(host, port, data) {
-    if (this.closed) return;
-    if (isBlockedOutboundPort(port, true)) {
-      throw new Error('blocked dangerous outbound port ' + port);
-    }
-    this.lastActive = Date.now();
-    const { address, family } = await resolveHost(host);
-    if (this.closed) return;
+  _sendResolved(address, family, port, data) {
     let sock;
     try {
       sock = this._sock(family);
@@ -671,6 +712,25 @@ class DatagramRelay {
         if (!this.closed && this.onError) this.onError(e);
       }
     });
+  }
+  async send(host, port, data) {
+    if (this.closed) return;
+    if (isBlockedOutboundPort(port, true)) {
+      throw new Error('blocked dangerous outbound port ' + port);
+    }
+    const now = Date.now();
+    this.lastActive = now;
+    if (host === this.cachedHost && now < this.cachedExp) {
+      this._sendResolved(this.cachedAddr, this.cachedFamily, port, data);
+      return;
+    }
+    const { address, family } = await resolveHost(host);
+    if (this.closed) return;
+    this.cachedHost = host;
+    this.cachedAddr = address;
+    this.cachedFamily = family;
+    this.cachedExp = Date.now() + 30000;
+    this._sendResolved(address, family, port, data);
   }
   close() {
     this.closed = true;

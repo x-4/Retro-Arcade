@@ -791,13 +791,13 @@ async function handleRequest(req, res) {
           encryption: 'none',
           security: useTls ? 'tls' : 'none',
           type: transportType,
+          host,
           path: basePath,
           mode: m,
           extra: uriExtraJson,
         });
         if (useTls) {
           q.set('sni', host);
-          q.set('host', host);
           q.set('alpn', 'h2,http/1.1');
           q.set('fp', 'chrome');
         }

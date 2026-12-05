@@ -18,7 +18,7 @@ const { ChunkList, DatagramRelay, isPrivateIP, isBlockedOutboundPort, encodeAddr
 const { noteAuthFail, isBanned, authFails, maskIp } = require('../src/security');
 const { CFG, extractToken, stageToken, checkConfig, computeMemoryProfile } = require('../src/config');
 const { Session, getTotalReserved, globalCapWaiters } = require('../src/session');
-const { fileSha256, redactTokenText } = require('../src/edge');
+const { fileSha256, redactTokenText, probeMetricsStream } = require('../src/edge');
 const { Channel } = require('../src/channel');
 const { extractMeta, extractHeaderPayload, readBody, unauthGetByIp, clientIp, SID_RE, hasClientPadding } = require('../src/router');
 
@@ -268,6 +268,11 @@ setInterval(() => {}, 10000);
     assert.strictEqual(isPrivateIP('::ffff:127.0.0.1'), true);
     assert.strictEqual(isPrivateIP('::ffff:7f00:1'), true);
     assert.strictEqual(isPrivateIP('64:ff9b::a00:1'), true);
+    assert.strictEqual(isPrivateIP('64:ff9b:1::1'), true);
+    assert.strictEqual(isPrivateIP('::127.0.0.1'), true);
+    assert.strictEqual(isPrivateIP('::ffff:0:127.0.0.1'), true);
+    assert.strictEqual(isPrivateIP('2001:0:4136:e378:8000:63bf:3fff:fdd2'), true);
+    assert.strictEqual(isPrivateIP('100::1'), true);
     assert.strictEqual(isPrivateIP('2002:c0a8:101::1'), true);
     assert.strictEqual(isPrivateIP('fd12:3456::1'), true);
     assert.strictEqual(isPrivateIP('8.8.8.8'), false);
@@ -276,6 +281,10 @@ setInterval(() => {}, 10000);
     const dec = parseAddrPort(enc, 0);
     assert.strictEqual(dec.port, 443);
     assert.strictEqual(dec.host, '2001:db8:0:0:0:0:0:1');
+    const fqdnDec = parseAddrPort(encodeAddrPort('example.com.', 443), 0);
+    assert.strictEqual(fqdnDec.host, 'example.com');
+    const badDomDec = parseAddrPort(encodeAddrPort('bad domain/path', 443), 0);
+    assert.strictEqual(badDomDec.error, 'invalid domain');
     const tok = extractToken(`service install ${edgeTokenRaw}`);
     assert.strictEqual(tok.nodeId, '11111111-2222-3333-4444-555555555555');
     const sha = await fileSha256(fakeEdge);
@@ -291,6 +300,40 @@ setInterval(() => {}, 10000);
     cl.consume(2);
     assert.deepStrictEqual(cl.take(2), Buffer.from([0x03, 0x04]));
     assert.strictEqual(cl.length, 1);
+    const clBig = new ChunkList();
+    for (let i = 0; i < 40; i++) clBig.push(Buffer.from([i, i + 1]));
+    clBig.consume(70);
+    assert.strictEqual(clBig.length, 10);
+    assert.strictEqual(clBig.take(2)[0], 35);
+
+    // 验证超 64KB 指标文本流式无截断提取 (probeMetricsStream) 与出站半开连接即时中止 (connectTcp cancel)
+    const bigMetricsSrv = http.createServer((q, r) => {
+      r.writeHead(200, { 'Content-Type': 'text/plain' });
+      const padLine = 'rpc_client_latency_bucket{le="0.5"} 1024\n';
+      for (let i = 0; i < 2200; i++) r.write(padLine); // >85KB 前置指标行
+      r.end('sync_ha_connections 4\nsync_total_requests 128\nsync_request_errors 2\n');
+    });
+    await new Promise((r) => bigMetricsSrv.listen(0, '127.0.0.1', r));
+    const parsedBigMetrics = await probeMetricsStream(bigMetricsSrv.address().port);
+    bigMetricsSrv.close();
+    assert.strictEqual(parsedBigMetrics.ok, true);
+    assert.strictEqual(parsedBigMetrics.ha, 4);
+    assert.strictEqual(parsedBigMetrics.reqs, 128);
+    assert.strictEqual(parsedBigMetrics.errs, 2);
+
+    const prevBlockPriv = CFG.blockPrivate;
+    CFG.blockPrivate = false;
+    try {
+      let cancelHook = null;
+      // 192.0.2.1 (TEST-NET-1) 模拟慢速未完成握手，验证调用取消钩子后毫秒级立即释放并返回
+      const cancelT0 = Date.now();
+      const pendingConn = connectTcp('192.0.2.1', 65530, (fn) => { cancelHook = fn; });
+      if (cancelHook) cancelHook();
+      await assert.rejects(() => pendingConn, /connect aborted/);
+      assert.ok(Date.now() - cancelT0 < 500);
+    } finally {
+      CFG.blockPrivate = prevBlockPriv;
+    }
 
     // 验证默认开启 SSRF 防护（CFG.blockPrivate === true）时主动拦截私网连接与解析，同时兼容混合解析（过滤私网保留公网 IP）
     assert.strictEqual(CFG.blockPrivate, true);
@@ -1034,6 +1077,7 @@ setInterval(() => {}, 10000);
     const parsedExtra = JSON.parse(parsedUri.searchParams.get('extra'));
     assert.strictEqual(parsedExtra.xPaddingBytes, '100-1000');
     assert.strictEqual(parsedExtra.scMaxEachPostBytes, 1000000);
+    assert.strictEqual(parsedExtra.scMinPostsIntervalMs, 10);
 
     // 验证社交预览机器人、命令行采集工具与空 UA 访问档案入口时均自动返回云存档伪装（除非显式携带 export=1）
     for (const botUa of ['', 'curl/8.5.0', 'Go-http-client/2.0', 'TelegramBot (like TwitterBot)', 'Slackbot-LinkExpanding 1.0', 'Mozilla/5.0 (compatible; CensysInspect/1.1)']) {
@@ -1062,7 +1106,7 @@ setInterval(() => {}, 10000);
     const localLines = Buffer.from(b64Local.body.toString().trim(), 'base64').toString('utf8').trim().split('\n');
     assert.strictEqual(localLines.length, 2);
     assert.ok(localLines[0].startsWith(`${expectedScheme}${UUID}@127.0.0.1:8080?`));
-    assert.ok(localLines[0].includes('security=none') && localLines[0].includes('mode=auto'));
+    assert.ok(localLines[0].includes('security=none') && localLines[0].includes('mode=auto') && localLines[0].includes('host=127.0.0.1'));
     assert.match(localLines[0], /#arcade-[0-9a-f]{4}$/);
     assert.ok(localLines[1].includes('mode=packet-up'));
     assert.match(localLines[1], /#arcade-[0-9a-f]{4}-backup$/);
@@ -1151,8 +1195,9 @@ setInterval(() => {}, 10000);
       assert.ok(yamlBody.includes('proxies:') && yamlBody.includes(`network: ${expectedTransport}`) && yamlBody.includes(`${expectedTransport}-opts:`));
       assert.match(yamlBody, /"arcade-[0-9a-f]{4}"/);
       assert.match(yamlBody, /"arcade-[0-9a-f]{4}-backup"/);
-      assert.ok(yamlBody.includes('proxy-groups:') && yamlBody.includes('tun:') && yamlBody.includes('find-process-mode: off') && yamlBody.includes('prefer-h3: false') && yamlBody.includes('interval: 300'));
-      assert.ok(yamlBody.includes('max-concurrency:') && yamlBody.includes('fallback-filter:') && yamlBody.includes('FALLBACK'));
+      assert.ok(yamlBody.includes('proxy-groups:') && yamlBody.includes('tun:') && yamlBody.includes('mtu: 1400') && yamlBody.includes('udp-timeout: 60') && yamlBody.includes('find-process-mode: off') && yamlBody.includes('prefer-h3: false') && yamlBody.includes('interval: 300'));
+      assert.ok(yamlBody.includes('max-concurrency:') && yamlBody.includes('sc-min-posts-interval: 10') && !yamlBody.includes('fallback-filter:') && yamlBody.includes('FALLBACK'));
+      assert.ok(yamlBody.indexOf('"🛡️ FALLBACK"') < yamlBody.indexOf('"⚡ AUTO-BEST"'));
       assert.ok(yamlBody.includes('sniffer:') && yamlBody.includes('direct-nameserver:') && yamlBody.includes('nameserver-policy:') && yamlBody.includes('h-keep-alive-period: 30') && yamlBody.includes('GEOIP,CN,DIRECT,no-resolve'));
     }
 
