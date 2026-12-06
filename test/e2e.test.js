@@ -871,21 +871,20 @@ setInterval(() => {}, 10000);
     assert.strictEqual(afterUnauth.status, 404);
     assert.strictEqual(afterUnauth.headers['x-padding'], undefined);
 
-    // 验证公网 IP 反复打开未鉴权 GET /api/v1/<sid> 后自动触发封禁并返回 404 JSON
-    const getProbeIp = '203.0.113.210';
-    for (let i = 0; i < 3; i++) {
+    // 验证弱网切网/浏览器取消连接时，空 GET /api/v1/<sid> 断连（未提交错误凭证）绝不误封正常用户 IP
+    const weakNetUserIp = '203.0.113.210';
+    for (let i = 0; i < 6; i++) {
       const cProbe = makeClient(false);
-      const gp = cProbe.request('GET', `/api/v1/${crypto.randomUUID()}`, { 'cf-connecting-ip': getProbeIp });
+      const gp = cProbe.request('GET', `/api/v1/${crypto.randomUUID()}`, { 'cf-connecting-ip': weakNetUserIp });
       await gp.resp;
       gp.abort();
       cProbe.close();
-      await new Promise((r) => setTimeout(r, 30));
+      await new Promise((r) => setTimeout(r, 20));
     }
-    const bannedGetProbe = await httpReq(`/api/v1/${crypto.randomUUID()}`, {
-      headers: { 'CF-Connecting-IP': getProbeIp },
+    const stillValidUser = await httpReq(`/api/v1/profile/${UUID}`, {
+      headers: { 'CF-Connecting-IP': weakNetUserIp, 'User-Agent': 'ArcadeClient/6.45' },
     });
-    assert.strictEqual(bannedGetProbe.status, 404);
-    assert.strictEqual(bannedGetProbe.headers['x-padding'], undefined);
+    assert.strictEqual(stillValidUser.status, 200);
 
     // 验证 packet-up seq=0 非法凭证预校验：直接返回 404 JSON 且不返回 X-Padding
     const pktAttackerIp = '203.0.113.215';
@@ -1071,13 +1070,17 @@ setInterval(() => {}, 10000);
     assert.ok(decodedEdgeLines[0].startsWith(`${expectedScheme}${UUID}@example.com:443?`));
     assert.ok(decodedEdgeLines[0].includes('path=%2Fapi%2Fv1') && decodedEdgeLines[0].includes('mode=packet-up') && decodedEdgeLines[0].includes('security=tls'));
     assert.match(decodedEdgeLines[0], /#arcade-[0-9a-f]{4}$/);
-    assert.ok(decodedEdgeLines[1].includes('mode=auto'));
+    assert.ok(decodedEdgeLines[1].includes('mode=packet-up'));
     assert.match(decodedEdgeLines[1], /#arcade-[0-9a-f]{4}-backup$/);
     const parsedUri = new URL(decodedEdgeLines[0]);
     const parsedExtra = JSON.parse(parsedUri.searchParams.get('extra'));
     assert.strictEqual(parsedExtra.xPaddingBytes, '100-1000');
     assert.strictEqual(parsedExtra.scMaxEachPostBytes, 1000000);
     assert.strictEqual(parsedExtra.scMinPostsIntervalMs, 10);
+    const parsedBackupUri = new URL(decodedEdgeLines[1]);
+    const parsedBackupExtra = JSON.parse(parsedBackupUri.searchParams.get('extra'));
+    assert.strictEqual(parsedBackupExtra.scMinPostsIntervalMs, 30);
+    assert.ok(JSON.stringify(parsedBackupExtra).includes('"2-4"'));
 
     // 验证社交预览机器人、命令行采集工具与空 UA 访问档案入口时均自动返回云存档伪装（除非显式携带 export=1）
     for (const botUa of ['', 'curl/8.5.0', 'Go-http-client/2.0', 'TelegramBot (like TwitterBot)', 'Slackbot-LinkExpanding 1.0', 'Mozilla/5.0 (compatible; CensysInspect/1.1)']) {

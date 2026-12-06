@@ -435,9 +435,9 @@ function clientIp(req) {
   return direct;
 }
 
-// 限制单个公网 IP 同时挂起的未鉴权会话数（鉴权通过即释放槽位，兼顾多路并发建连与防探测扫描）
+// 限制单个公网 IP 同时挂起的未鉴权会话数（鉴权通过即释放槽位，超限仅做 429 流控、绝不误封正常突发 IP）
 const unauthGetByIp = new Map();
-const MAX_UNAUTH_GET_PER_IP = 16;
+const MAX_UNAUTH_GET_PER_IP = 64;
 
 // 全局共享的街机 SSE 广播池（O(1) 单定时器驱动所有在线观战/游戏客户端，上限 256 个连接 + 慢客户端背压熔断）
 const sseClients = new Set();
@@ -686,10 +686,11 @@ async function handleRequest(req, res) {
       const forwardedHttps = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase() === 'https';
       const useTls = isEdge || forwardedHttps || explicitPort === 443 || (!isLocalHost && explicitPort === 0);
       const port = explicitPort || (useTls ? 443 : CFG.port);
-      // 处于跨区同步边缘或 PaaS 上游网关后方时优先采用高兼容 packet-up 作为主通道；裸机直连优先 auto
-      const primaryMode = (isEdge || (hasGatewayHeader && !isLocalHost)) ? 'packet-up' : 'auto';
-      const altMode = primaryMode === 'packet-up' ? 'auto' : 'packet-up';
-      const modes = [[primaryMode, ''], [altMode, 'backup']];
+      // 处于跨区同步边缘或 PaaS 上游缓冲网关后方时，流式请求体会被中间层缓冲挂起，主备双通道均锁定 packet-up（备选采用低并发稳健档）
+      const isProxiedGateway = isEdge || (hasGatewayHeader && !isLocalHost);
+      const modes = isProxiedGateway
+        ? [['packet-up', '', false], ['packet-up', 'backup', true]]
+        : [['auto', '', false], ['packet-up', 'backup', false]];
       const protoScheme = stageToken('scheme');
       const protoName = protoScheme.replace(/:\/\/$/, '');
       const transportType = stageToken('transport');
@@ -748,8 +749,9 @@ async function handleRequest(req, res) {
         const proxyNames = [];
         const tlsSnippet = stageToken('yamlItemTls').replace('__HOST__', JSON.stringify(host));
         const extraSnippet = stageToken('yamlExtraBlock');
+        const conservativeExtraSnippet = extraSnippet.replace('"8-16"', '"2-4"').replace('interval: 10', 'interval: 30');
 
-        for (const [m, suffix] of modes) {
+        for (const [m, suffix, isConservative] of modes) {
           const itemName = suffix ? `${baseName}-${suffix}` : baseName;
           proxyNames.push(itemName);
           const block = [
@@ -768,7 +770,7 @@ async function handleRequest(req, res) {
             `      path: ${JSON.stringify(basePath)}`,
             `      host: ${JSON.stringify(host)}`,
             `      mode: ${m}`,
-            extraSnippet
+            isConservative ? conservativeExtraSnippet : extraSnippet
           );
           proxyBlocks.push(block.join('\n'));
         }
@@ -786,7 +788,8 @@ async function handleRequest(req, res) {
 
       const epHost = host.includes(':') ? `[${host}]` : host;
       const uriExtraJson = stageToken('uriExtraJson');
-      const lines = modes.map(([m, suffix]) => {
+      const conservativeUriExtra = uriExtraJson.replace('"8-16"', '"2-4"').replace('"scMinPostsIntervalMs":10', '"scMinPostsIntervalMs":30');
+      const lines = modes.map(([m, suffix, isConservative]) => {
         const q = new URLSearchParams({
           encryption: 'none',
           security: useTls ? 'tls' : 'none',
@@ -794,7 +797,7 @@ async function handleRequest(req, res) {
           host,
           path: basePath,
           mode: m,
-          extra: uriExtraJson,
+          extra: isConservative ? conservativeUriExtra : uriExtraJson,
         });
         if (useTls) {
           q.set('sni', host);
@@ -852,9 +855,8 @@ async function handleRequest(req, res) {
     }
     const trackIp = ip && !isPrivateIP(ip) ? ip : '';
     if (!sessions.has(sid) && trackIp && (unauthGetByIp.get(trackIp) || 0) >= MAX_UNAUTH_GET_PER_IP) {
-      noteAuthFail(ip);
       stats.rejected++;
-      return respondJson(res, 404, { ok: false, error: 'not found' });
+      return respondJson(res, 429, { ok: false, error: 'too many pending sessions' });
     }
     const s = upsertSession(sid);
     if (!s) return respond(res, 503);
@@ -956,9 +958,8 @@ async function handleRequest(req, res) {
     if (registry.size >= CFG.maxChannels) { stats.rejected++; return respond(res, 503); }
     const trackIp = ip && !isPrivateIP(ip) ? ip : '';
     if (trackIp && (unauthGetByIp.get(trackIp) || 0) >= MAX_UNAUTH_GET_PER_IP) {
-      noteAuthFail(ip);
       stats.rejected++;
-      return respondJson(res, 404, { ok: false, error: 'not found' });
+      return respondJson(res, 429, { ok: false, error: 'too many pending sessions' });
     }
     const s = upsertSession(sid);
     if (!s) return respond(res, 503);
@@ -984,7 +985,7 @@ async function handleRequest(req, res) {
     log('debug', `${label} downlink opened`);
     onGone(req, res, () => {
       releaseUnauthSlot();
-      if (!s.wasAuth && channel.state === 'init') channel.noteFailOnce();
+      if (!s.wasAuth && channel.state === 'init' && channel.rx.length > 0) channel.noteFailOnce();
       log('debug', `${label} downlink closed`);
       channel.destroy(false);
       s.close();
