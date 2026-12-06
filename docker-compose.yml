@@ -5,6 +5,10 @@ services:
     container_name: neon-arcade
     restart: unless-stopped
     stop_grace_period: 12s
+    ulimits:
+      nofile:
+        soft: 65535
+        hard: 65535
     ports:
       - "${LISTEN:-0.0.0.0}:${PORT:-8080}:${PORT:-8080}/tcp"
     environment:

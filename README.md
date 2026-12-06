@@ -117,15 +117,19 @@ npm start
 Description=NEON PIXEL Retro Arcade Server
 After=network-online.target
 Wants=network-online.target
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
 WorkingDirectory=/opt/Retro-Arcade
 EnvironmentFile=-/opt/Retro-Arcade/.env
+ExecStartPre=/usr/bin/node /opt/Retro-Arcade/index.js --check
 ExecStart=/usr/bin/node /opt/Retro-Arcade/index.js
 Restart=always
 RestartSec=3
+TimeoutStopSec=12
 LimitNOFILE=65535
+OOMScoreAdjust=-300
 
 [Install]
 WantedBy=multi-user.target
@@ -210,6 +214,7 @@ docker run -d \
    - `UUID`：**强烈建议在平台环境变量面板中显式填写一个固定标准 UUID**（可通过 `uuidgen` 或 `node -e "console.log(crypto.randomUUID())"` 生成），确保无状态实例重建或扩缩容后管理凭证恒定不变。
    - `TOKEN`：按需选填跨区同步扩展令牌；留空则直接通过平台自带的 HTTPS 域名对外提供完整服务。
 3. **探针与资源适配**：
+   - 实例副本数请固定为 **单实例（`Replicas = 1`）**，确保有状态实时序列会话命中同一进程内存。
    - 存活探针路径填 `/healthz`，就绪探针路径填 `/readyz`。
    - 程序会自动检测容器 `256MB / 512MB` cgroup 内存上限切换紧凑缓冲档位，并在只读根文件系统下自动回退至 `/tmp/neon-arcade` 运行。
 
