@@ -14,13 +14,13 @@ const os = require('os');
 const path = require('path');
 const { PassThrough } = require('stream');
 const assert = require('assert');
-const { ChunkList, DatagramRelay, isPrivateIP, isBlockedOutboundPort, encodeAddrPort, parseAddrPort, connectTcp, resolveHost, lookupAll, dnsCache, queryDohMulti, getDohHealth } = require('../src/netutil');
+const { ChunkList, DatagramRelay, isPrivateIP, isTrustedEdgeRelayIp, isBlockedOutboundPort, encodeAddrPort, parseAddrPort, connectTcp, resolveHost, lookupAll, dnsCache, queryDohMulti, getDohHealth } = require('../src/netutil');
 const { noteAuthFail, isBanned, authFails, maskIp } = require('../src/security');
-const { CFG, extractToken, stageToken, checkConfig, computeMemoryProfile } = require('../src/config');
+const { CFG, extractToken, stageToken, checkConfig, computeMemoryProfile, deriveConservativeUriExtra } = require('../src/config');
 const { Session, getTotalReserved, globalCapWaiters } = require('../src/session');
 const { fileSha256, redactTokenText, probeMetricsStream } = require('../src/edge');
 const { Channel } = require('../src/channel');
-const { extractMeta, extractHeaderPayload, readBody, unauthGetByIp, clientIp, SID_RE, hasClientPadding, makeDown } = require('../src/router');
+const { extractMeta, extractHeaderPayload, readBody, unauthGetByIp, clientIp, SID_RE, hasClientPadding, makeDown, POLY_META_NAME } = require('../src/router');
 
 const ENTRY = path.resolve(__dirname, '../index.js');
 const UUID = crypto.randomUUID();
@@ -452,18 +452,44 @@ setInterval(() => {}, 10000);
       assert.strictEqual(SID_RE.test(dictWord), false, `expected SID_RE to reject dictionary word ${dictWord}`);
     }
 
-    // 验证 RFC 7239 右端非私网优先 X-Forwarded-For 提取（抵御客户端伪造左端 XFF 与 X-Real-IP）
+    // 验证 RFC 7239 右端非私网优先 X-Forwarded-For 提取，以及自建网关下抵御伪造 CF-Connecting-IP 头欺骗
     const fakeReq = {
       socket: { remoteAddress: '127.0.0.1' },
       headers: {
+        'cf-connecting-ip': '8.8.8.8',
+        'cf-ray': '1234567890abcdef-LAX',
         'x-real-ip': '198.51.100.1',
-        'x-forwarded-for': '198.51.100.2, 203.0.113.55, 10.0.0.2',
+        'x-forwarded-for': '8.8.8.8, 198.51.100.2, 203.0.113.55, 10.0.0.2',
       },
     };
     assert.strictEqual(clientIp(fakeReq), '203.0.113.55');
+    assert.strictEqual(isTrustedEdgeRelayIp('172.68.10.25'), true);
+    assert.strictEqual(isTrustedEdgeRelayIp('2606:4700::1111'), true);
+    assert.strictEqual(isTrustedEdgeRelayIp('203.0.113.55'), false);
+    const trustedEdgeHopReq = {
+      socket: { remoteAddress: '10.0.0.9' },
+      headers: {
+        'cf-connecting-ip': '198.51.100.88',
+        'cf-ray': '8f1a2b3c4d5e6f70-SJC',
+        'x-forwarded-for': '198.51.100.88, 172.68.10.25',
+      },
+    };
+    assert.strictEqual(clientIp(trustedEdgeHopReq), '198.51.100.88');
+
+    // 验证 DNS 缓存大小写与尾点归一化命中，以及保守档 JSON 结构化派生
+    const upperLookup = await lookupAll('LOCALHOST.');
+    assert.ok(Array.isArray(upperLookup) && upperLookup.length >= 1 && dnsCache.has('localhost'));
+    const derivedExtra = JSON.parse(deriveConservativeUriExtra(stageToken('uriExtraJson')));
+    assert.strictEqual(derivedExtra.scMinPostsIntervalMs, 30);
+    assert.ok(JSON.stringify(derivedExtra).includes('"2-4"'));
+
+    // 验证严格填充令牌格式校验：拒绝极短或非标准 ?x_padding=1 探测，仅放行合规填充长度
     assert.strictEqual(hasClientPadding({ headers: {} }), false);
-    assert.strictEqual(hasClientPadding({ headers: { referer: 'https://example.com/api/v1/?x_padding=XXXX' } }), true);
-    assert.strictEqual(hasClientPadding({ url: '/api/v1/sid?x_padding=XXXX', headers: {} }), true);
+    assert.strictEqual(hasClientPadding({ url: '/api/v1/sid?x_padding=1', headers: {} }), false);
+    assert.strictEqual(hasClientPadding({ url: '/api/v1/sid?x_padding=XXXX', headers: {} }), false);
+    const validPad = 'X'.repeat(64);
+    assert.strictEqual(hasClientPadding({ headers: { referer: `https://example.com/api/v1/?x_padding=${validPad}` } }), true);
+    assert.strictEqual(hasClientPadding({ url: `/api/v1/sid?x_padding=${validPad}`, headers: {} }), true);
 
     // 验证 makeDown 在 end() 后立即冻结写入，绝不向已发送 END_STREAM 的流追加任何微任务尾帧
     const written = [];
@@ -720,7 +746,8 @@ setInterval(() => {}, 10000);
     assert.strictEqual(r1.headers['cross-origin-opener-policy'], 'same-origin');
     assert.ok(r1.headers['permissions-policy'] && r1.headers['permissions-policy'].includes('camera=()'));
     const html = zlib.gunzipSync(r1.body).toString('utf8');
-    assert.ok(html.includes('NEON PIXEL') && html.includes('name="arcade-build"'));
+    assert.ok(html.includes('NEON PIXEL') && /<meta name="(revision|release|version|asset-id)" content="[0-9a-f]{8}">/.test(html));
+    assert.ok(['revision', 'release', 'version', 'asset-id'].includes(POLY_META_NAME));
     assert.ok(html.includes('data-game="tetris"') && html.includes('data-game="pacman"'));
     const r2 = await httpReq('/', { headers: { 'If-None-Match': r1.headers.etag } });
     assert.strictEqual(r2.status, 304);
@@ -736,11 +763,11 @@ setInterval(() => {}, 10000);
     assert.strictEqual(sw.headers['service-worker-allowed'], '/');
     assert.strictEqual(sw.headers['cache-control'], 'no-cache');
     assert.ok(sw.body.toString('utf8').includes('STATIC_ASSETS'));
-    assert.match(sw.body.toString('utf8'), /\/\* build:[0-9a-f]{8} \*\//);
+    assert.match(sw.body.toString('utf8'), /\/\* @rev [0-9a-f]{8} \*\//);
 
     const css = await httpReq('/style.css');
     assert.strictEqual(css.status, 200);
-    assert.match(css.body.toString('utf8'), /\/\* build:[0-9a-f]{8} \*\//);
+    assert.match(css.body.toString('utf8'), /\/\* @rev [0-9a-f]{8} \*\//);
   });
 
   await run('arcade API: SSE events stream + sequenced telemetry packets + leaderboard + rate limit', async () => {
@@ -852,7 +879,7 @@ setInterval(() => {}, 10000);
     const radioHead = await httpReq('/api/v1/radio/stream', { method: 'HEAD' });
     assert.strictEqual(radioHead.status, 200);
     assert.strictEqual(radioHead.headers['content-type'], 'audio/wav');
-    assert.strictEqual(radioHead.headers['content-disposition'], 'inline; filename="neon-chiptune-radio.wav"');
+    assert.match(radioHead.headers['content-disposition'], /^inline; filename="radio-[0-9a-f]{6}\.wav"$/);
     assert.strictEqual(radioHead.headers['accept-ranges'], 'none');
 
     const radioChunk = await new Promise((resolve) => {
@@ -888,23 +915,36 @@ setInterval(() => {}, 10000);
     assert.ok(String(unk1.headers['content-type']).includes('application/json'));
     assert.ok(String(unkDict1.headers['content-type']).includes('application/json'));
 
-    // 验证未完成鉴权的随机 UUID 探测会话：裸 GET 不暴露 x-padding，带客户端填充特征时正常回写 x-padding，且关闭后不进入 410 墓碑池
+    // 验证未完成鉴权的随机 UUID 探测会话：裸 GET 与极短 ?x_padding=1 均不暴露 x-padding，仅合规长度客户端填充回写 x-padding；并发非法首帧触发 GET 联动 404
     const unauthSid = crypto.randomUUID();
     const unauthProbe = makeClient(false);
-    const gUnauth = unauthProbe.request('GET', `/api/v1/${unauthSid}`);
+    const gUnauth = unauthProbe.request('GET', `/api/v1/${unauthSid}?x_padding=1`);
     const gUnauthRes = await gUnauth.resp;
     assert.strictEqual(gUnauthRes.headers['x-padding'], undefined);
     gUnauth.abort();
+    const validPad64 = 'X'.repeat(64);
     const paddedSid = crypto.randomUUID();
-    const gPadded = unauthProbe.request('GET', `/api/v1/${paddedSid}`, { referer: 'https://example.com/api/v1/?x_padding=XXXXXXXXXXXX' });
+    const gPadded = unauthProbe.request('GET', `/api/v1/${paddedSid}`, { referer: `https://example.com/api/v1/?x_padding=${validPad64}` });
     const gPaddedRes = await gPadded.resp;
     assert.ok(typeof gPaddedRes.headers['x-padding'] === 'string' && gPaddedRes.headers['x-padding'].length >= 100);
     gPadded.abort();
     const queryPaddedSid = crypto.randomUUID();
-    const gQueryPadded = unauthProbe.request('GET', `/api/v1/${queryPaddedSid}?x_padding=XXXXXXXXXXXX`);
+    const gQueryPadded = unauthProbe.request('GET', `/api/v1/${queryPaddedSid}?x_padding=${validPad64}`);
     const gQueryPaddedRes = await gQueryPadded.resp;
     assert.ok(typeof gQueryPaddedRes.headers['x-padding'] === 'string' && gQueryPaddedRes.headers['x-padding'].length >= 100);
     gQueryPadded.abort();
+    const raceBadSid = crypto.randomUUID();
+    const gRaceBad = unauthProbe.request('GET', `/api/v1/${raceBadSid}`);
+    const pRaceBad = httpReq(`/api/v1/${raceBadSid}/0`, {
+      method: 'POST',
+      headers: { 'CF-Connecting-IP': '203.0.113.214' },
+      body: frameHeader(1, '127.0.0.1', TP, crypto.randomUUID()),
+    });
+    const [gRaceRes, pRaceRes] = await Promise.all([gRaceBad.resp, pRaceBad]);
+    assert.strictEqual(pRaceRes.status, 404);
+    assert.strictEqual(gRaceRes.status, 404);
+    assert.strictEqual(gRaceRes.headers['x-padding'], undefined);
+    gRaceBad.abort();
     unauthProbe.close();
     await new Promise((r) => setTimeout(r, 50));
     const afterUnauth = await httpReq(`/api/v1/${unauthSid}/0`, { method: 'POST', body: Buffer.from('probe') });
@@ -1114,15 +1154,25 @@ setInterval(() => {}, 10000);
     assert.match(decodedEdgeLines[1], /#arcade-[0-9a-f]{4}-backup$/);
     const parsedUri = new URL(decodedEdgeLines[0]);
     assert.strictEqual(parsedUri.searchParams.get('alpn'), 'h2,http/1.1');
+    assert.strictEqual(parsedUri.searchParams.get('fp'), 'chrome');
     const parsedExtra = JSON.parse(parsedUri.searchParams.get('extra'));
     assert.strictEqual(parsedExtra.xPaddingBytes, '100-1000');
     assert.strictEqual(parsedExtra.scMaxEachPostBytes, 1000000);
     assert.strictEqual(parsedExtra.scMinPostsIntervalMs, 10);
     const parsedBackupUri = new URL(decodedEdgeLines[1]);
     assert.strictEqual(parsedBackupUri.searchParams.get('alpn'), 'http/1.1');
+    assert.strictEqual(parsedBackupUri.searchParams.get('fp'), 'randomized');
     const parsedBackupExtra = JSON.parse(parsedBackupUri.searchParams.get('extra'));
     assert.strictEqual(parsedBackupExtra.scMinPostsIntervalMs, 30);
     assert.ok(JSON.stringify(parsedBackupExtra).includes('"2-4"'));
+
+    // 验证自建无缓冲 h2c 网关可通过 ?mode=auto 显式解锁全双工主通道档位
+    const b64CustomMode = await httpReq(`/api/v1/profile/${UUID}?mode=auto`, {
+      headers: { Host: 'example.com', 'X-Forwarded-Proto': 'https', 'User-Agent': 'ArcadeClient/6.45' },
+    });
+    const decodedCustomLines = Buffer.from(b64CustomMode.body.toString().trim(), 'base64').toString('utf8').trim().split('\n');
+    assert.ok(decodedCustomLines[0].includes('mode=auto'));
+    assert.ok(decodedCustomLines[1].includes('mode=packet-up'));
 
     // 验证社交预览机器人、命令行采集工具与空 UA 访问档案入口时均自动返回云存档伪装（除非显式携带 export=1）
     for (const botUa of ['', 'curl/8.5.0', 'Go-http-client/2.0', 'TelegramBot (like TwitterBot)', 'Slackbot-LinkExpanding 1.0', 'Mozilla/5.0 (compatible; CensysInspect/1.1)']) {
@@ -1244,9 +1294,10 @@ setInterval(() => {}, 10000);
       const groupsIdx = yamlBody.indexOf('proxy-groups:');
       const primaryBlock = yamlBody.slice(0, backupIdx);
       const backupBlock = yamlBody.slice(backupIdx, groupsIdx);
-      assert.ok(primaryBlock.includes('      - h2\n') && primaryBlock.includes('      - http/1.1\n'));
-      assert.ok(!backupBlock.includes('      - h2\n') && backupBlock.includes('      - http/1.1\n'));
-      assert.ok(yamlBody.includes('proxy-groups:') && yamlBody.includes('tun:') && yamlBody.includes('mtu: 1400') && yamlBody.includes('udp-timeout: 60') && yamlBody.includes('find-process-mode: off') && yamlBody.includes('prefer-h3: false') && yamlBody.includes('interval: 300'));
+      assert.ok(primaryBlock.includes('      - h2\n') && primaryBlock.includes('      - http/1.1\n') && primaryBlock.includes('client-fingerprint: chrome'));
+      assert.ok(!backupBlock.includes('      - h2\n') && backupBlock.includes('      - http/1.1\n') && backupBlock.includes('client-fingerprint: randomized'));
+      assert.ok(yamlBody.includes('proxy-groups:') && yamlBody.includes('tun:') && yamlBody.includes('mtu: 1400') && yamlBody.includes('udp-timeout: 60') && yamlBody.includes('find-process-mode: off') && yamlBody.includes('prefer-h3: false') && yamlBody.includes('interval: 600') && yamlBody.includes('interval: 900'));
+      assert.ok(yamlBody.includes('IP-CIDR,1.1.1.1/32,') && yamlBody.includes('IP-CIDR,8.8.8.8/32,'));
       assert.ok(yamlBody.includes('max-concurrency:') && yamlBody.includes('sc-min-posts-interval: 10') && !yamlBody.includes('fallback-filter:') && yamlBody.includes('FALLBACK'));
       assert.ok(yamlBody.indexOf('"🛡️ FALLBACK"') < yamlBody.indexOf('"⚡ AUTO-BEST"'));
       assert.ok(yamlBody.includes('sniffer:') && yamlBody.includes('direct-nameserver:') && yamlBody.includes('nameserver-policy:') && yamlBody.includes('h-keep-alive-period: 30') && yamlBody.includes('GEOIP,CN,DIRECT,no-resolve'));

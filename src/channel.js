@@ -23,12 +23,12 @@ function findUser(idBytes) {
 const registry = new Set();
 
 class Channel {
-  constructor(down, label, ip) {
+  constructor(down, label, ip, handshakeMs = CFG.handshakeMs) {
     this.down = down;
     this.label = label;
     this.ip = ip || '';
     stats.total++;
-    this.handshakeTimer = setTimeout(() => { if (this.state === 'init') this._fail('handshake timeout'); }, CFG.handshakeMs);
+    this.handshakeTimer = setTimeout(() => { if (this.state === 'init') this._fail('handshake timeout'); }, handshakeMs);
     this.handshakeTimer.unref();
     this.rx = new ChunkList();
     this.state = 'init'; // init | stream | dgram | arena
@@ -68,14 +68,9 @@ class Channel {
         stats.down += chunk.length;
         mixStageSeed(chunk.length, 1);
         this.downCount++;
-        const total = Buffer.concat([STAGE_ACK, chunk]);
-        if (total.length > 500 && total.length < 16384) {
-          const cut = Math.floor(total.length * (0.35 + Math.random() * 0.3));
-          const w1 = this.down.write(total.subarray(0, cut), true);
-          const w2 = this.down.write(total.subarray(cut));
-          return w1 && w2;
-        }
-        return this.down.write(total);
+        const w1 = this.down.write(STAGE_ACK);
+        const w2 = this.down.write(chunk);
+        return w1 && w2;
       }
       return this.down.write(STAGE_ACK);
     }
@@ -83,23 +78,19 @@ class Channel {
     stats.down += chunk.length;
     mixStageSeed(chunk.length, 1);
     this.downCount++;
-    if (this.downCount <= 3 && chunk.length > 500 && chunk.length < 16384) {
-      const cut = Math.floor(chunk.length * (0.35 + Math.random() * 0.3));
-      const w1 = this.down.write(chunk.subarray(0, cut), true);
-      const w2 = this.down.write(chunk.subarray(cut));
-      return w1 && w2;
-    }
     return this.down.write(chunk);
   }
 
-  // 零拷贝双段帧写出：握手前 3 包仍走随机切分混淆，稳定期直接分写帧头与载荷交由底层 cork/uncork 聚合，消除大块内存拷贝
+  // 零拷贝双段帧写出：直接分写帧头与载荷交由底层微批队列聚合，消除大块内存拷贝与人为拆包统计特征
   sendDownPair(headBuf, bodyBuf) {
     if (this.dead) return false;
     if (!bodyBuf || !bodyBuf.length) return this.sendDown(headBuf);
-    if (!this.headerSent || this.downCount < 3) {
-      return this.sendDown(Buffer.concat([headBuf, bodyBuf]));
-    }
     this.touch();
+    if (!this.headerSent) {
+      this.headerSent = true;
+      clearTimeout(this.headerTimer);
+      this.down.write(STAGE_ACK);
+    }
     const totalLen = headBuf.length + bodyBuf.length;
     stats.down += totalLen;
     mixStageSeed(totalLen, 1);
@@ -177,7 +168,7 @@ class Channel {
       this.remote = sock;
       this.state = 'stream';
       this._bindRemote(sock);
-      this.headerTimer = setTimeout(() => this.sendDown(null), 18 + Math.floor(Math.random() * 24));
+      this.headerTimer = setTimeout(() => this.sendDown(null), 4);
       this.headerTimer.unref();
       if (rest.length) await this._writeRemote(rest);
     } else if (op === 2) {
@@ -185,13 +176,13 @@ class Channel {
       this.state = 'dgram';
       this.udpTarget = { host, port };
       this.udp = new DatagramRelay((h, pt, msg) => this._udpReply(msg));
-      this.headerTimer = setTimeout(() => this.sendDown(null), 12 + Math.floor(Math.random() * 20));
+      this.headerTimer = setTimeout(() => this.sendDown(null), 4);
       this.headerTimer.unref();
       this._parseUdp();
     } else {
       log('debug', `${this.label} arena`);
       this.state = 'arena';
-      this.headerTimer = setTimeout(() => this.sendDown(null), 12 + Math.floor(Math.random() * 20));
+      this.headerTimer = setTimeout(() => this.sendDown(null), 4);
       this.headerTimer.unref();
       await this._parseMux();
     }

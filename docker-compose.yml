@@ -9,6 +9,7 @@ services:
       nofile:
         soft: 65535
         hard: 65535
+    # 默认桥接网络下 LISTEN 控制宿主机端口绑定地址，容器内部保持双栈监听；若改用 network_mode: host 请将 LISTEN 移入 environment
     ports:
       - "${LISTEN:-0.0.0.0}:${PORT:-8080}:${PORT:-8080}/tcp"
     environment:

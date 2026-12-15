@@ -6,15 +6,15 @@ const fs = require('fs');
 const path = require('path');
 const zlib = require('zlib');
 const crypto = require('crypto');
-const { CFG, BASE, USERS, INSTANCE_TAG, EDGE, stageToken } = require('./config');
+const { CFG, BASE, USERS, INSTANCE_TAG, EDGE, stageToken, deriveConservativeUriExtra } = require('./config');
 const { log } = require('./log');
 const { stats } = require('./stats');
 const { isBanned, noteAuthFail, safeEq, maskIp } = require('./security');
-const { isPrivateIP } = require('./netutil');
+const { isPrivateIP, isTrustedEdgeRelayIp } = require('./netutil');
 const { Channel, registry, findUser, STAGE_REV } = require('./channel');
-const { closedSessions, sessions, upsertSession } = require('./session');
+const { closedSessions, rejectedSessions, rejectSession, sessions, upsertSession } = require('./session');
 const { snapshot, prometheusMetrics, renderAdminHtml } = require('./monitor');
-const { getPulseBuffer, recordScore, recordTelemetry, listReplays, getReplay, recordReplay, startRadioStream, loadBoard } = require('./arcade');
+const { getPulseBuffer, recordScore, recordTelemetry, listReplays, getReplay, recordReplay, startRadioStream, loadBoard, RADIO_FILENAME } = require('./arcade');
 
 // ───────────────────────────── 静态站点（复古街机前端，带异步内存缓存 + ETag + Gzip） ─────────────────────────────
 
@@ -36,6 +36,8 @@ const MIME_TYPES = {
 
 const COMPRESSIBLE = new Set(['.html', '.css', '.js', '.json', '.svg', '.txt']);
 const staticCache = new Map();
+const POLY_META_NAMES = ['revision', 'release', 'version', 'asset-id'];
+const POLY_META_NAME = POLY_META_NAMES[(parseInt(INSTANCE_TAG.slice(0, 2), 16) || 0) % POLY_META_NAMES.length];
 
 async function getStaticEntry(full, ext) {
   const st = await fs.promises.stat(full);
@@ -43,12 +45,12 @@ async function getStaticEntry(full, ext) {
   const cached = staticCache.get(full);
   if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) return cached;
   let raw = await fs.promises.readFile(full);
-  // 实例级多态页面与静态资源签名：按部署凭证确定性注入唯一构建元数据，实现“一实例一 ETag”消除静态指纹同源聚类
+  // 实例级多态页面与静态资源签名：采用通用标准元数据键名注入随机盐标识，实现“一实例一 ETag”且无固定私有标签特征
   if (ext === '.html') {
-    const htmlStr = raw.toString('utf8').replace('</head>', `  <meta name="arcade-build" content="${INSTANCE_TAG}">\n</head>`);
+    const htmlStr = raw.toString('utf8').replace('</head>', `  <meta name="${POLY_META_NAME}" content="${INSTANCE_TAG}">\n</head>`);
     raw = Buffer.from(htmlStr, 'utf8');
   } else if (ext === '.js' || ext === '.css') {
-    raw = Buffer.concat([raw, Buffer.from(`\n/* build:${INSTANCE_TAG} */\n`, 'utf8')]);
+    raw = Buffer.concat([raw, Buffer.from(`\n/* @rev ${INSTANCE_TAG} */\n`, 'utf8')]);
   }
   const hash = crypto.createHash('sha1').update(raw).digest('hex').slice(0, 16);
   const etag = `"${hash}"`;
@@ -121,16 +123,20 @@ const CLIENT_UA_RE = new RegExp(stageToken('clientUaPattern'), 'i');
 const SID_RE = /^(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]{16,64}|(?=.*\d)[A-Za-z0-9_-]{16,64})$/i;
 const PREVIEW_BOT_UA_RE = /TelegramBot|Discordbot|Slackbot|WhatsApp|Twitterbot|facebookexternalhit|LinkedInBot|Applebot|Googlebot|bingbot|YandexBot|Baiduspider|HeadlessChrome|PhantomJS|UrlScan|censys|shodan|fofa|zoomeye|binaryedge|leakix|expanse|netsystemsresearch|zgrab|masscan|nmap|nuclei|httpx|curl\/|wget\/|python-requests|python-urllib|go-http-client|libwww-perl|scrapy/i;
 
+const CLIENT_PAD_TOKEN_RE = /(?:^|[?&;\s])x_padding=X{32,2048}(?:$|[&#;\s])/;
+const CLIENT_PAD_HDR_RE = /^X{32,2048}$/;
+
 function hasClientPadding(req) {
   const hdrs = req && req.headers ? req.headers : {};
-  if (hdrs[PAD_HEADER.toLowerCase()]) return true;
+  const directPad = hdrs[PAD_HEADER.toLowerCase()];
+  if (directPad && CLIENT_PAD_HDR_RE.test(String(directPad).trim())) return true;
   const ref = String(hdrs.referer || '');
-  if (ref.includes('padding=')) return true;
+  if (ref && CLIENT_PAD_TOKEN_RE.test(ref)) return true;
   const ck = String(hdrs.cookie || '');
-  if (ck.includes('padding=')) return true;
+  if (ck && CLIENT_PAD_TOKEN_RE.test(ck)) return true;
   const url = String((req && req.url) || '');
   const qi = url.indexOf('?');
-  return qi >= 0 && url.slice(qi + 1).includes('padding=');
+  return qi >= 0 && CLIENT_PAD_TOKEN_RE.test(url.slice(qi));
 }
 
 function parseCookies(h) {
@@ -447,6 +453,34 @@ async function readStreamPrefix(it, minBytes, timeoutMs) {
   }
 }
 
+async function readRestFromIterator(it, prefixBuf, limit, timeoutMs = CFG.bodyTimeoutMs || 30000) {
+  const chunks = prefixBuf && prefixBuf.length ? [prefixBuf] : [];
+  let n = prefixBuf ? prefixBuf.length : 0;
+  if (n > limit) throw Object.assign(new Error('too large'), { status: 413 });
+  for (;;) {
+    let timer = null;
+    const step = await Promise.race([
+      it.next(),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => {
+          reject(Object.assign(new Error('body read timeout'), { status: 408 }));
+        }, timeoutMs);
+        timer.unref();
+      }),
+    ]).finally(() => {
+      if (timer) clearTimeout(timer);
+    });
+    if (!step || step.done) break;
+    const c = step.value;
+    if (c && c.length) {
+      n += c.length;
+      if (n > limit) throw Object.assign(new Error('too large'), { status: 413 });
+      chunks.push(c);
+    }
+  }
+  return chunks.length === 0 ? Buffer.alloc(0) : (chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, n));
+}
+
 let paddingRing = crypto.randomBytes(1536).toString('base64url');
 setInterval(() => { paddingRing = crypto.randomBytes(1536).toString('base64url'); }, 300000).unref();
 function paddingValue() {
@@ -455,19 +489,30 @@ function paddingValue() {
   return paddingRing.slice(off, off + len);
 }
 
+const CF_RAY_RE = /^[0-9a-f]{16}-[a-z]{3}$/i;
+
+function isLocalUpstream(req) {
+  const direct = String((req && req.socket && req.socket.remoteAddress) || '').replace(/^::ffff:/, '');
+  return isPrivateIP(direct);
+}
+
 function clientIp(req) {
   const direct = String((req.socket && req.socket.remoteAddress) || '').replace(/^::ffff:/, '');
   if (isPrivateIP(direct)) {
     const cf = String(req.headers[CF_IP_HEADER] || '').trim();
-    if (net.isIP(cf)) return cf;
+    const cfRay = String(req.headers[CF_RAY_HEADER] || '').trim();
     const xff = String(req.headers['x-forwarded-for'] || '');
-    if (xff) {
-      const parts = xff.split(',').map((p) => p.trim()).filter((p) => net.isIP(p));
-      for (let i = parts.length - 1; i >= 0; i--) {
-        if (!isPrivateIP(parts[i])) return parts[i];
-      }
-      if (parts.length > 0) return parts[parts.length - 1];
-    }
+    const parts = xff ? xff.split(',').map((p) => p.trim()).filter((p) => net.isIP(p)) : [];
+    const pubParts = parts.filter((p) => !isPrivateIP(p));
+    const isLoopback = direct === '127.0.0.1' || direct === '::1';
+    const lastPubHop = pubParts.length > 0 ? pubParts[pubParts.length - 1] : '';
+    // 仅当本地启用跨区边缘同步守护且来自回环链路，或携带合法 CF-Ray 且最右公网跳点属于官方 Anycast 边缘网段时才采信 CF-Connecting-IP，
+    // 彻底封堵自建 Web 网关或非边缘 PaaS 下伪造 CF-Connecting-IP 绕过封禁及恶意封锁正常用户 IP
+    const trustEdgeHeader = (EDGE.enabled && isLoopback && (pubParts.length === 0 || pubParts.includes(cf) || isTrustedEdgeRelayIp(lastPubHop))) ||
+      (CF_RAY_RE.test(cfRay) && lastPubHop && isTrustedEdgeRelayIp(lastPubHop) && pubParts.includes(cf));
+    if (trustEdgeHeader && net.isIP(cf)) return cf;
+    if (pubParts.length > 0) return lastPubHop;
+    if (parts.length > 0) return parts[parts.length - 1];
     const real = String(req.headers['x-real-ip'] || '').trim();
     if (net.isIP(real)) return real;
   }
@@ -615,7 +660,7 @@ async function handleArcadeApi(req, res, pathname, query) {
     if (req.method === 'HEAD') {
       res.setHeader('Content-Type', 'audio/wav');
       res.setHeader('Cache-Control', 'no-store');
-      res.setHeader('Content-Disposition', 'inline; filename="neon-chiptune-radio.wav"');
+      res.setHeader('Content-Disposition', `inline; filename="${RADIO_FILENAME}"`);
       res.setHeader('Accept-Ranges', 'none');
       res.end();
       return true;
@@ -647,8 +692,7 @@ async function handleRequest(req, res) {
 
   if (pathname === '/healthz') return respond(res, 200, 'ok');
   if (pathname === '/readyz') {
-    if (stats.draining) return respond(res, 503, 'draining');
-    if (registry.size >= CFG.maxChannels) return respond(res, 503, 'overloaded');
+    if (stats.draining || registry.size >= CFG.maxChannels) return respond(res, 503, 'unavailable');
     return respond(res, 200, 'ready');
   }
   if (pathname.startsWith('/api/v1/metrics/')) {
@@ -725,11 +769,11 @@ async function handleRequest(req, res) {
       const forwardedHttps = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase() === 'https';
       const useTls = isEdge || forwardedHttps || explicitPort === 443 || (!isLocalHost && explicitPort === 0);
       const port = explicitPort || (useTls ? 443 : CFG.port);
-      // 处于跨区同步边缘或 PaaS 上游缓冲网关后方时，流式请求体会被中间层缓冲挂起，主备双通道均锁定 packet-up（备选采用低并发稳健档）
+      // 处于跨区同步边缘或 PaaS 上游缓冲网关后方时默认锁定 packet-up（备选采用低并发稳健档），同时支持自建无缓冲 h2c 网关通过 ?mode=auto 显式导出全双工档位
       const isProxiedGateway = isEdge || (hasGatewayHeader && !isLocalHost);
-      const modes = isProxiedGateway
-        ? [['packet-up', '', false], ['packet-up', 'backup', true]]
-        : [['auto', '', false], ['packet-up', 'backup', false]];
+      const modeOverride = ((query.match(/(?:^|&)mode=(auto|packet-up|stream-up|stream-one)(?:&|$)/) || [])[1]) || '';
+      const primaryMode = modeOverride || (isProxiedGateway ? 'packet-up' : 'auto');
+      const modes = [[primaryMode, '', false], ['packet-up', 'backup', isProxiedGateway]];
       const protoScheme = stageToken('scheme');
       const protoName = protoScheme.replace(/:\/\/$/, '');
       const transportType = stageToken('transport');
@@ -787,7 +831,9 @@ async function handleRequest(req, res) {
         const proxyBlocks = [];
         const proxyNames = [];
         const tlsSnippet = stageToken('yamlItemTls').replace('__HOST__', JSON.stringify(host));
-        const conservativeTlsSnippet = tlsSnippet.replace('      - h2\n', '');
+        const conservativeTlsSnippet = tlsSnippet
+          .replace('      - h2\n', '')
+          .replace('client-fingerprint: chrome', 'client-fingerprint: randomized');
         const extraSnippet = stageToken('yamlExtraBlock');
         const conservativeExtraSnippet = extraSnippet.replace('"8-16"', '"2-4"').replace('interval: 10', 'interval: 30');
 
@@ -828,7 +874,7 @@ async function handleRequest(req, res) {
 
       const epHost = host.includes(':') ? `[${host}]` : host;
       const uriExtraJson = stageToken('uriExtraJson');
-      const conservativeUriExtra = uriExtraJson.replace('"8-16"', '"2-4"').replace('"scMinPostsIntervalMs":10', '"scMinPostsIntervalMs":30');
+      const conservativeUriExtra = deriveConservativeUriExtra(uriExtraJson);
       const lines = modes.map(([m, suffix, isConservative]) => {
         const q = new URLSearchParams({
           encryption: 'none',
@@ -842,7 +888,7 @@ async function handleRequest(req, res) {
         if (useTls) {
           q.set('sni', host);
           q.set('alpn', isConservative ? 'http/1.1' : 'h2,http/1.1');
-          q.set('fp', 'chrome');
+          q.set('fp', isConservative ? 'randomized' : 'chrome');
         }
         const tag = encodeURIComponent(suffix ? `${baseName}-${suffix}` : baseName);
         return `${protoScheme}${subUser.text}@${epHost}:${port}?${q.toString()}#${tag}`;
@@ -863,9 +909,9 @@ async function handleRequest(req, res) {
     return respond(res, 404);
   }
 
-  // 统一同步网关响应头与主动探测防御：先验格式与封禁状态，仅对合法交互暴露网关特征头
-  res.setHeader('Access-Control-Allow-Origin', req.headers.origin || '*');
+  // 统一同步网关响应头与主动探测防御：先验路径格式与封禁状态，不在未鉴权探测上提前暴露跨域反射或网关特征头
   if (req.method === 'OPTIONS') {
+    res.setHeader('Access-Control-Allow-Origin', req.headers.origin || '*');
     res.setHeader('Access-Control-Allow-Methods', req.headers['access-control-request-method'] || '*');
     res.setHeader('Access-Control-Allow-Headers', req.headers['access-control-request-headers'] || '*');
     return respond(res, 200);
@@ -880,8 +926,10 @@ async function handleRequest(req, res) {
   if (sid && !SID_RE.test(sid)) return respondJson(res, 404, { ok: false, error: 'not found' });
 
   const ip = clientIp(req);
+  const localHop = isLocalUpstream(req);
   const label = `[${maskIp(ip)}${sid ? ' ' + sid.slice(0, 8) : ''}]`;
   if (isBanned(ip)) { stats.rejected++; return respondJson(res, 404, { ok: false, error: 'not found' }); }
+  if (sid && rejectedSessions.get(sid) > Date.now()) return respondJson(res, 404, { ok: false, error: 'not found' });
   if (sid && closedSessions.has(sid)) return respond(res, 410);
 
   // —— 上行请求：分包上行 packet-up（有 seq）/ 流式上行 stream-up（POST 无 seq）
@@ -909,6 +957,7 @@ async function handleRequest(req, res) {
       const validAuth = head.buf.length >= 17 && head.buf[0] === STAGE_REV && Boolean(findUser(head.buf.subarray(1, 17)));
       if (!validAuth) {
         if (head.buf.length > 0) {
+          rejectSession(sid);
           if (s.channel) s.channel.noteFailOnce();
           else noteAuthFail(ip);
         }
@@ -919,8 +968,9 @@ async function handleRequest(req, res) {
         s.close();
         return respondJson(res, 404, { ok: false, error: 'not found' });
       }
+      s.markAuth();
       res.setHeader(PAD_HEADER, paddingValue());
-      res.setHeader('X-Accel-Buffering', 'no');
+      if (localHop) res.setHeader('X-Accel-Buffering', 'no');
       res.setHeader('Cache-Control', 'no-store');
       res.statusCode = 200;
       res.flushHeaders();
@@ -929,7 +979,7 @@ async function handleRequest(req, res) {
       if (!s.channel || s.channel.dead) { killStream(req); return res.end(); } // 会话在等到下行连接之前就已关闭
       try {
         await s.channel.push(head.buf);
-        if (s.isAuth()) s.wasAuth = true;
+        if (s.isAuth()) s.markAuth();
         if (!head.done) {
           for (;;) {
             const { value, done } = await it.next();
@@ -950,27 +1000,53 @@ async function handleRequest(req, res) {
       return;
     }
 
-    // packet-up
+    // packet-up：对未鉴权会话的 seq=0 首帧先流式预读 17 字节立即校验凭证，杜绝读取 16MB 大包后才验权造成的慢速内存放大
     const declared = Number(req.headers['content-length'] || 0);
     if (declared > CFG.maxPost) return respond(res, 413);
-    let reserve = declared || 65536;
-    try { await s.admit(seqNum, reserve); } catch { return respond(res, 500); }
+    let reserve = (seqNum === 0 && !s.wasAuth) ? Math.min(declared || 65536, 65536) : (declared || 65536);
+    try { await s.admit(seqNum, reserve); } catch (e) { return respond(res, e && e.status ? e.status : 500); }
     let payload;
     try {
       payload = extractHeaderPayload(req);
       if (req.method !== 'GET') {
-        const body = req._preReadBody !== undefined ? req._preReadBody : await readBody(req, CFG.maxPost);
-        payload = payload ? Buffer.concat([payload, body]) : body;
+        if (req._preReadBody !== undefined) {
+          payload = payload ? Buffer.concat([payload, req._preReadBody]) : req._preReadBody;
+        } else if (seqNum === 0 && !s.wasAuth && !payload) {
+          const it = req[Symbol.asyncIterator]();
+          const head = await readStreamPrefix(it, 17, 3000);
+          if (head.buf.length > 0) {
+            const validPkt = head.buf.length >= 17 && head.buf[0] === STAGE_REV && Boolean(findUser(head.buf.subarray(1, 17)));
+            if (!validPkt) {
+              rejectSession(sid);
+              if (s.channel) s.channel.noteFailOnce();
+              else noteAuthFail(ip);
+              if (!head.done) {
+                if (!req.httpVersionMajor || req.httpVersionMajor < 2) res.setHeader('Connection', 'close');
+                res.once('finish', () => killStream(req));
+              }
+              drain(req);
+              s.close();
+              return respondJson(res, 404, { ok: false, error: 'not found' });
+            }
+            s.markAuth();
+          }
+          payload = head.done ? head.buf : await readRestFromIterator(it, head.buf, CFG.maxPost);
+        } else {
+          const body = await readBody(req, CFG.maxPost);
+          payload = payload ? Buffer.concat([payload, body]) : body;
+        }
       }
       payload = payload || Buffer.alloc(0);
       if (seqNum === 0 && !s.wasAuth && payload.length > 0) {
         const validPkt = payload.length >= 17 && payload[0] === STAGE_REV && Boolean(findUser(payload.subarray(1, 17)));
         if (!validPkt) {
+          rejectSession(sid);
           if (s.channel) s.channel.noteFailOnce();
           else noteAuthFail(ip);
           s.close();
           return respondJson(res, 404, { ok: false, error: 'not found' });
         }
+        s.markAuth();
       }
       if (payload.length > reserve) {
         const delta = payload.length - reserve;
@@ -993,7 +1069,7 @@ async function handleRequest(req, res) {
     return respond(res, 200);
   }
 
-  // —— 下行请求：GET /<sid>（packet-up / stream-up 的下行事件流）
+  // —— 下行请求：GET /<sid>（packet-up / stream-up 的下行事件流，带 80ms 并发首帧预鉴权窗口与严格填充校验）
   if (sid && req.method === 'GET') {
     if (registry.size >= CFG.maxChannels) { stats.rejected++; return respond(res, 503); }
     const trackIp = ip && !isPrivateIP(ip) ? ip : '';
@@ -1003,7 +1079,8 @@ async function handleRequest(req, res) {
     }
     const s = upsertSession(sid);
     if (!s) return respond(res, 503);
-    if (s.channel) return respond(res, 409);
+    if (s.channel || s.downPending) return respond(res, 409);
+    s.downPending = true;
     let slotReleased = false;
     const releaseUnauthSlot = () => {
       if (slotReleased || !trackIp) return;
@@ -1013,14 +1090,39 @@ async function handleRequest(req, res) {
       else unauthGetByIp.delete(trackIp);
     };
     if (trackIp) unauthGetByIp.set(trackIp, (unauthGetByIp.get(trackIp) || 0) + 1);
-    if (s.wasAuth || hasClientPadding(req)) res.setHeader(PAD_HEADER, paddingValue());
-    res.setHeader('X-Accel-Buffering', 'no');
+    let clientGone = false;
+    onGone(req, res, () => {
+      clientGone = true;
+      releaseUnauthSlot();
+    });
+    await s.whenPreAuthSettled(80);
+    s.downPending = false;
+    if (clientGone || req.destroyed || res.destroyed) {
+      releaseUnauthSlot();
+      return;
+    }
+    if (s.closed) {
+      releaseUnauthSlot();
+      return respondJson(res, 404, { ok: false, error: 'not found' });
+    }
+    if (s.channel) {
+      releaseUnauthSlot();
+      return respond(res, 409);
+    }
+    const paddedClient = hasClientPadding(req);
+    if (s.wasAuth || paddedClient) res.setHeader(PAD_HEADER, paddingValue());
+    if (localHop) res.setHeader('X-Accel-Buffering', 'no');
     res.setHeader('Cache-Control', 'no-store');
     res.setHeader('Content-Type', 'text/event-stream');
     res.statusCode = 200;
     res.flushHeaders();
-    const channel = new Channel(makeDown(res), label, ip);
-    channel.onAuth = releaseUnauthSlot;
+    const hsTimeout = (s.wasAuth || paddedClient) ? CFG.handshakeMs : Math.min(CFG.handshakeMs, 4000);
+    const channel = new Channel(makeDown(res), label, ip, hsTimeout);
+    channel.onAuth = () => {
+      s.markAuth();
+      releaseUnauthSlot();
+    };
+    if (s.wasAuth) releaseUnauthSlot();
     s.attach(channel);
     log('debug', `${label} downlink opened`);
     onGone(req, res, () => {
@@ -1049,7 +1151,7 @@ async function handleRequest(req, res) {
     }
 
     res.setHeader(PAD_HEADER, paddingValue());
-    res.setHeader('X-Accel-Buffering', 'no');
+    if (localHop) res.setHeader('X-Accel-Buffering', 'no');
     res.setHeader('Cache-Control', 'no-store');
     res.setHeader('Content-Type', 'text/event-stream');
     res.statusCode = 200;
@@ -1093,4 +1195,4 @@ async function handleRequest(req, res) {
   return respondJson(res, 405, { ok: false, error: 'method not allowed' });
 }
 
-module.exports = { handler, handleRequest, extractMeta, extractHeaderPayload, clientIp, readBody, unauthGetByIp, SID_RE, hasClientPadding, makeDown };
+module.exports = { handler, handleRequest, extractMeta, extractHeaderPayload, clientIp, readBody, unauthGetByIp, SID_RE, hasClientPadding, makeDown, POLY_META_NAME };

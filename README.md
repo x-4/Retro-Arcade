@@ -224,23 +224,32 @@ docker run -d \
 
 在独立域名 VPS 部署且未启用 `TOKEN` 时，建议在 `.env` 中设 `LISTEN=127.0.0.1`，并前置 **Caddy 2** 或 **Nginx** 提供 HTTPS（TLS 1.3 + HTTP/2）：
 
-**Caddyfile 示例（推荐，默认支持无缓冲双向流转发）：**
+**Caddyfile 示例（推荐，原生 h2c 多路复用回源 + 剥离外部伪造边缘头）：**
 
 ```caddyfile
 arcade.example.com {
-    reverse_proxy 127.0.0.1:8080
+    reverse_proxy 127.0.0.1:8080 {
+        header_up -CF-Connecting-IP
+        header_up -CF-Ray
+        transport http {
+            versions h2c 1.1
+        }
+    }
 }
 ```
 
-**Nginx 站点配置要点（需关闭请求与响应缓冲以保障实时流低延迟）：**
+**Nginx 站点配置要点（需关闭请求与响应缓冲、放开流请求体上限并清洗外部伪造头）：**
 
 ```nginx
 server {
-    listen 443 ssl http2;
+    listen 443 ssl;
+    http2 on;
     server_name arcade.example.com;
 
     ssl_certificate     /path/to/fullchain.pem;
     ssl_certificate_key /path/to/privkey.pem;
+
+    client_max_body_size 32m;
 
     location / {
         proxy_pass http://127.0.0.1:8080;
@@ -250,6 +259,8 @@ server {
         proxy_read_timeout 360s;
         proxy_send_timeout 360s;
         proxy_set_header Host $host;
+        proxy_set_header CF-Connecting-IP "";
+        proxy_set_header CF-Ray "";
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $scheme;
@@ -270,7 +281,7 @@ server {
 | `PORT` | `8080` | HTTP/1.1 + h2c 统一服务监听端口（同步支持 `PORT_FILE`） |
 | `UUID` | *(自动生成)* | 运维控制台与联机档案授权凭证；支持英文逗号分隔配置多个有效 UUID（同步支持 `UUID_FILE`） |
 | `TOKEN` | *(空)* | 跨区状态同步扩展令牌（可选，兼容完整安装命令粘贴提取；同步支持 `TOKEN_FILE`） |
-| `LISTEN` | `0.0.0.0` | 监听绑定地址（兼容裸机监听与 `docker-compose.yml` 端口映射，如 `127.0.0.1`、`0.0.0.0` 或 `::`；同步支持 `LISTEN_FILE`） |
+| `LISTEN` | `0.0.0.0` | 监听绑定地址（裸机运行控制进程绑定 IP；Compose 默认桥接模式下控制宿主机映射绑定 IP，若使用 `network_mode: host` 需在 `environment` 中显式透传 `LISTEN`；同步支持 `LISTEN_FILE`） |
 
 ### CLI 命令行选项
 

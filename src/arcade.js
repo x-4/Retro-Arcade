@@ -8,6 +8,7 @@ const { ROOT, CFG, INSTANCE_TAG, stateDir } = require('./config');
 const { stats, mixStageSeed } = require('./stats');
 
 const MAX_ENTRIES = 15;
+const RADIO_FILENAME = `radio-${INSTANCE_TAG.slice(0, 6)}.wav`;
 const VALID_GAMES = ['snake', 'breakout', 'invaders', 'runner', 'tetris', 'pacman'];
 const DEFAULT_BOARD = {
   snake: [
@@ -505,7 +506,7 @@ function startRadioStream(res) {
   }
   res.setHeader('Content-Type', 'audio/wav');
   res.setHeader('Cache-Control', 'no-store');
-  res.setHeader('Content-Disposition', 'inline; filename="neon-chiptune-radio.wav"');
+  res.setHeader('Content-Disposition', `inline; filename="${RADIO_FILENAME}"`);
   res.setHeader('Accept-Ranges', 'none');
   res.statusCode = 200;
 
@@ -525,4 +526,4 @@ function startRadioStream(res) {
   ensureRadioLoop();
 }
 
-module.exports = { getPulse, getPulseBuffer, recordScore, recordTelemetry, loadBoard, flushBoardSync, listReplays, getReplay, recordReplay, startRadioStream, radioClients };
+module.exports = { getPulse, getPulseBuffer, recordScore, recordTelemetry, loadBoard, flushBoardSync, listReplays, getReplay, recordReplay, startRadioStream, radioClients, RADIO_FILENAME };

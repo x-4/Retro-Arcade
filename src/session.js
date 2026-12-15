@@ -8,12 +8,18 @@ const { mixStageSeed } = require('./stats');
 const sessions = new Map();
 const MAX_SESSIONS = 8192;
 const closedSessions = new Map();
+const rejectedSessions = new Map();
 let totalReserved = 0;
 const globalCapWaiters = new Set();
 function getTotalReserved() { return totalReserved; }
 function tombstone(id) {
   closedSessions.set(id, Date.now() + 120000);
   if (closedSessions.size > 20000) closedSessions.delete(closedSessions.keys().next().value);
+}
+function rejectSession(id) {
+  if (!id) return;
+  rejectedSessions.set(id, Date.now() + 10000);
+  if (rejectedSessions.size > 4096) rejectedSessions.delete(rejectedSessions.keys().next().value);
 }
 
 class Session {
@@ -27,6 +33,7 @@ class Session {
     this.streamUp = false;
     this.wasAuth = false;
     this.waiters = [];
+    this.authWaiters = [];
     this.capWaiters = new Set();
     this.reserved = 0;
     this.gapTimer = null;
@@ -56,7 +63,32 @@ class Session {
 
   // 会话是否已完成首帧校验并进入活跃同步态
   isAuth() {
-    return !!(this.channel && !this.channel.dead && this.channel.state !== 'init');
+    return !!(this.wasAuth || (this.channel && !this.channel.dead && this.channel.state !== 'init'));
+  }
+
+  markAuth() {
+    if (this.wasAuth) return;
+    this.wasAuth = true;
+    for (const w of this.authWaiters) w();
+    this.authWaiters = [];
+  }
+
+  whenPreAuthSettled(timeoutMs = 80) {
+    if (this.wasAuth || this.closed) return Promise.resolve();
+    return new Promise((resolve) => {
+      let timer = null;
+      const done = () => {
+        if (timer) { clearTimeout(timer); timer = null; }
+        resolve();
+      };
+      timer = setTimeout(() => {
+        const idx = this.authWaiters.indexOf(done);
+        if (idx >= 0) this.authWaiters.splice(idx, 1);
+        resolve();
+      }, timeoutMs);
+      timer.unref();
+      this.authWaiters.push(done);
+    });
   }
 
   attach(channel) {
@@ -89,9 +121,13 @@ class Session {
   // 1) 序号恰为 nextSeq 的帧无条件放行（确保 seq=0 首帧或当前急需顺序帧绝不死锁）；
   // 2) 未完成首帧校验前限制乱序缓冲为 preAuthBufferBytes (2MB)，校验通过后自动解锁至 maxBufferBytes (64MB)，同时受全局总配额 maxTotalBufferBytes (128MB) 约束。
   async admit(seq, n) {
+    const totalLimit = CFG.maxTotalBufferBytes || 128 * 1024 * 1024;
+    const hardCeiling = totalLimit + (CFG.maxPost || 16 * 1024 * 1024);
+    if (totalReserved + n > hardCeiling) {
+      throw Object.assign(new Error('buffer overloaded'), { status: 503 });
+    }
     while (!this.closed && seq !== this.nextSeq) {
       const limit = this.isAuth() ? CFG.maxBufferBytes : (CFG.preAuthBufferBytes || 2 * 1024 * 1024);
-      const totalLimit = CFG.maxTotalBufferBytes || 128 * 1024 * 1024;
       if (this.reserved < limit && totalReserved < totalLimit) break;
       await new Promise((resolve) => {
         const wake = () => {
@@ -137,7 +173,7 @@ class Session {
         this._wake();
         try {
           if (item.data.length) await this.channel.push(item.data);
-          if (this.isAuth()) this.wasAuth = true;
+          if (this.isAuth()) this.markAuth();
           this._wake();
           item.resolve();
         } catch (e) {
@@ -169,6 +205,8 @@ class Session {
     this.pending.clear();
     for (const w of this.waiters) w();
     this.waiters = [];
+    for (const w of this.authWaiters) w();
+    this.authWaiters = [];
     this._wake();
     if (this.channel) this.channel.destroy(false);
   }
@@ -208,10 +246,11 @@ function sampleStageLanes(baseSeed) {
   ];
 }
 
-// 定期清理过期的会话墓碑
+// 定期清理过期的会话墓碑与短期鉴权拒绝记录
 setInterval(() => {
   const now = Date.now();
   for (const [id, exp] of closedSessions) if (exp <= now) closedSessions.delete(id);
+  for (const [id, exp] of rejectedSessions) if (exp <= now) rejectedSessions.delete(id);
 }, 15000).unref();
 
-module.exports = { Session, sessions, closedSessions, tombstone, upsertSession, sampleStageLanes, getTotalReserved, globalCapWaiters, MAX_SESSIONS };
+module.exports = { Session, sessions, closedSessions, rejectedSessions, tombstone, rejectSession, upsertSession, sampleStageLanes, getTotalReserved, globalCapWaiters, MAX_SESSIONS };

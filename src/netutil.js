@@ -189,6 +189,49 @@ function isPrivateIP(ip) {
   return false;
 }
 
+// 受信任公网 Anycast 边缘回源网段校验（用于在通用 Web 网关场景下鉴别真实边缘回源与客户端伪造头）
+const EDGE_RELAY_V4_CIDRS = [
+  [0xad_f5_30_00, 20], // 173.245.48.0/20
+  [0x67_15_f4_00, 22], // 103.21.244.0/22
+  [0x67_16_c8_00, 22], // 103.22.200.0/22
+  [0x67_1f_04_00, 22], // 103.31.4.0/22
+  [0x8d_65_40_00, 18], // 141.101.64.0/18
+  [0x6c_a2_c0_00, 18], // 108.162.192.0/18
+  [0xbe_5d_f0_00, 20], // 190.93.240.0/20
+  [0xbc_72_60_00, 20], // 188.114.96.0/20
+  [0xc5_ea_f0_00, 22], // 197.234.240.0/22
+  [0xc6_29_80_00, 17], // 198.41.128.0/17
+  [0xa2_9e_00_00, 15], // 162.158.0.0/15
+  [0x68_10_00_00, 13], // 104.16.0.0/13
+  [0x68_18_00_00, 14], // 104.24.0.0/14
+  [0xac_40_00_00, 13], // 172.64.0.0/13
+  [0x83_00_48_00, 22], // 131.0.72.0/22
+].map(([base, bits]) => [base >>> 0, (0xffffffff << (32 - bits)) >>> 0]);
+
+function isTrustedEdgeRelayIp(ip) {
+  const clean = String(ip || '').trim().replace(/^::ffff:/i, '');
+  if (net.isIPv4(clean)) {
+    const [a, b, c, d] = clean.split('.').map(Number);
+    const num = (((a << 24) | (b << 16) | (c << 8) | d) >>> 0);
+    for (let i = 0; i < EDGE_RELAY_V4_CIDRS.length; i++) {
+      const [base, mask] = EDGE_RELAY_V4_CIDRS[i];
+      if (((num & mask) >>> 0) === base) return true;
+    }
+    return false;
+  }
+  if (net.isIPv6(clean)) {
+    const g = expandIPv6Groups(clean);
+    if (!g) return false;
+    if (g[0] === 0x2400 && g[1] === 0xcb00) return true;
+    if (g[0] === 0x2606 && g[1] === 0x4700) return true;
+    if (g[0] === 0x2803 && g[1] === 0xf800) return true;
+    if (g[0] === 0x2405 && (g[1] === 0xb500 || g[1] === 0x8100)) return true;
+    if (g[0] === 0x2a06 && (g[1] & 0xfff8) === 0x98c0) return true;
+    if (g[0] === 0x2c0f && g[1] === 0xf248) return true;
+  }
+  return false;
+}
+
 // 解析通用帧地址：port(2) + type(1) + addr。数据不足返回 null
 function parseAddrPort(buf, off) {
   if (buf.length < off + 4) return null;
@@ -264,12 +307,12 @@ process.on('exit', () => dohAgent.destroy());
 const CF_DOH_HOST = Buffer.from('Y2xvdWRmbGFyZS1kbnMuY29t', 'base64').toString('utf8');
 
 const DOH_PROVIDERS = [
-  { name: 'cf-1', ip: '1.1.1.1', sni: CF_DOH_HOST, path: (h, t) => `/dns-query?name=${encodeURIComponent(h)}&type=${t}`, headers: { accept: 'application/dns-json', host: CF_DOH_HOST } },
-  { name: 'cf-2', ip: '1.0.0.1', sni: CF_DOH_HOST, path: (h, t) => `/dns-query?name=${encodeURIComponent(h)}&type=${t}`, headers: { accept: 'application/dns-json', host: CF_DOH_HOST } },
-  { name: 'gg-1', ip: '8.8.8.8', sni: 'dns.google', path: (h, t) => `/resolve?name=${encodeURIComponent(h)}&type=${t}`, headers: { accept: 'application/dns-json', host: 'dns.google' } },
-  { name: 'gg-2', ip: '8.8.4.4', sni: 'dns.google', path: (h, t) => `/resolve?name=${encodeURIComponent(h)}&type=${t}`, headers: { accept: 'application/dns-json', host: 'dns.google' } },
-  { name: 'ali-1', ip: '223.5.5.5', sni: 'dns.alidns.com', path: (h, t) => `/resolve?name=${encodeURIComponent(h)}&type=${t}`, headers: { accept: 'application/json', host: 'dns.alidns.com' } },
-  { name: 'ali-2', ip: '223.6.6.6', sni: 'dns.alidns.com', path: (h, t) => `/resolve?name=${encodeURIComponent(h)}&type=${t}`, headers: { accept: 'application/json', host: 'dns.alidns.com' } },
+  { name: 'cf-1', ip: '1.1.1.1', sni: CF_DOH_HOST, path: (h, t) => `/dns-query?name=${encodeURIComponent(h)}&type=${t}`, headers: { accept: 'application/dns-json', host: CF_DOH_HOST }, cooldownUntil: 0 },
+  { name: 'cf-2', ip: '1.0.0.1', sni: CF_DOH_HOST, path: (h, t) => `/dns-query?name=${encodeURIComponent(h)}&type=${t}`, headers: { accept: 'application/dns-json', host: CF_DOH_HOST }, cooldownUntil: 0 },
+  { name: 'gg-1', ip: '8.8.8.8', sni: 'dns.google', path: (h, t) => `/resolve?name=${encodeURIComponent(h)}&type=${t}`, headers: { accept: 'application/dns-json', host: 'dns.google' }, cooldownUntil: 0 },
+  { name: 'gg-2', ip: '8.8.4.4', sni: 'dns.google', path: (h, t) => `/resolve?name=${encodeURIComponent(h)}&type=${t}`, headers: { accept: 'application/dns-json', host: 'dns.google' }, cooldownUntil: 0 },
+  { name: 'ali-1', ip: '223.5.5.5', sni: 'dns.alidns.com', path: (h, t) => `/resolve?name=${encodeURIComponent(h)}&type=${t}`, headers: { accept: 'application/json', host: 'dns.alidns.com' }, cooldownUntil: 0 },
+  { name: 'ali-2', ip: '223.6.6.6', sni: 'dns.alidns.com', path: (h, t) => `/resolve?name=${encodeURIComponent(h)}&type=${t}`, headers: { accept: 'application/json', host: 'dns.alidns.com' }, cooldownUntil: 0 },
 ];
 let preferredDohIdx = 0;
 let dohConsecutiveFails = 0;
@@ -338,7 +381,12 @@ function queryDohMulti(host) {
   return new Promise((resolve, reject) => {
     let settled = false;
     let inFlight = 0;
-    const order = [preferredDohIdx, ...DOH_PROVIDERS.map((_, i) => i).filter((i) => i !== preferredDohIdx)];
+    const nowTs = Date.now();
+    const allIdxs = [preferredDohIdx, ...DOH_PROVIDERS.map((_, i) => i).filter((i) => i !== preferredDohIdx)];
+    const order = [
+      ...allIdxs.filter((i) => DOH_PROVIDERS[i].cooldownUntil <= nowTs),
+      ...allIdxs.filter((i) => DOH_PROVIDERS[i].cooldownUntil > nowTs),
+    ];
     let idx = 0;
     const staggerTimers = new Set();
 
@@ -381,6 +429,7 @@ function queryDohMulti(host) {
         if (list.length > 0) {
           settled = true;
           cleanup();
+          prov.cooldownUntil = 0;
           preferredDohIdx = provIdx;
           dohConsecutiveFails = 0;
           dohBypassUntil = 0;
@@ -391,10 +440,14 @@ function queryDohMulti(host) {
         if (nxdomainCount === results.length) {
           settled = true;
           cleanup();
+          prov.cooldownUntil = 0;
           dohConsecutiveFails = 0;
           dohBypassUntil = 0;
           fallbackLocalDns(false);
           return;
+        }
+        if (results.every((r) => r.status === 'rejected')) {
+          prov.cooldownUntil = Date.now() + 60000;
         }
         if (idx < order.length) {
           tryNext();
@@ -484,7 +537,8 @@ function fetchDnsList(host, entry) {
   return p;
 }
 
-function lookupAll(host) {
+function lookupAll(rawHost) {
+  const host = String(rawHost || '').trim().toLowerCase().replace(/\.$/, '');
   const now = Date.now();
   const c = dnsCache.get(host);
   if (c) {
@@ -753,6 +807,7 @@ module.exports = {
   DatagramRelay,
   UdpAssoc: DatagramRelay,
   isPrivateIP,
+  isTrustedEdgeRelayIp,
   isBlockedOutboundPort,
   unpackEndpointMeta,
   packEndpointMeta,
