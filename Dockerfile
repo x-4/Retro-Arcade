@@ -36,6 +36,6 @@ ENV NODE_ENV=production \
 EXPOSE 8080
 
 USER node
-ENTRYPOINT ["/sbin/tini", "--", "node", "/app/index.js"]
+ENTRYPOINT ["/sbin/tini", "--", "sh", "-c", "MEM=$(cat /sys/fs/cgroup/memory.max 2>/dev/null || cat /sys/fs/cgroup/memory/memory.limit_in_bytes 2>/dev/null || echo max); FLAGS=''; if [ \"$MEM\" != \"max\" ] && [ \"$MEM\" -gt 0 ] 2>/dev/null && [ \"$MEM\" -le 536870912 ]; then HEAP=$((MEM / 1048576 * 65 / 100)); [ \"$HEAP\" -lt 96 ] && HEAP=96; FLAGS=\"--max-old-space-size=$HEAP\"; fi; exec node $FLAGS /app/index.js \"$@\"", "--"]
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
   CMD ["node", "/app/index.js", "--healthcheck"]

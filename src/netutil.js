@@ -602,6 +602,7 @@ async function resolveHost(host) {
 // 出站高危/滥用端口拦截表：阻断邮件垃圾外发、内网共享扫描、BT 流量及 UDP 反射放大端口，保护宿主机信誉
 const DANGEROUS_OUTBOUND_PORTS = new Set([
   23, 25, 135, 137, 138, 139, 445, 465, 587,
+  3333, 4444, 5555, 7777, 14433, 14444,
   6881, 6882, 6883, 6884, 6885, 6886, 6887, 6888, 6889,
 ]);
 const DANGEROUS_UDP_ONLY_PORTS = new Set([1900, 11211]);

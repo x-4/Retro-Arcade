@@ -19,6 +19,28 @@ function findUser(idBytes) {
   return found;
 }
 
+// 轻量级令牌桶平滑限速器：在 <=512MB 小内存共享容器上平滑突发流量峰值，防止瞬间打满共享宿主机网卡与缓冲区
+class TokenBucket {
+  constructor(bytesPerSec, burstBytes) {
+    this.rate = Math.max(0, Number(bytesPerSec) || 0);
+    this.burst = Math.max(65536, Number(burstBytes) || Math.floor(this.rate * 0.5) || 65536);
+    this.tokens = this.burst;
+    this.lastRefill = Date.now();
+  }
+  consume(bytes) {
+    if (this.rate <= 0 || bytes <= 0) return 0;
+    const now = Date.now();
+    const elapsedSec = Math.max(0, (now - this.lastRefill) / 1000);
+    if (elapsedSec > 0) {
+      this.tokens = Math.min(this.burst, this.tokens + elapsedSec * this.rate);
+      this.lastRefill = now;
+    }
+    this.tokens -= bytes;
+    if (this.tokens >= 0) return 0;
+    return Math.min(500, Math.max(1, Math.ceil((-this.tokens / this.rate) * 1000)));
+  }
+}
+
 // ───────────────────────────── 实时状态通道 ─────────────────────────────
 const registry = new Set();
 
@@ -46,6 +68,8 @@ class Channel {
     this.uplinkGraceTimer = null;
     this.downCount = 0;
     this.lastDrainLatency = 0;
+    this.rateBucket = CFG.maxChannelBytesPerSec > 0 ? new TokenBucket(CFG.maxChannelBytesPerSec) : null;
+    this.rateTimer = null;
     registry.add(this);
   }
 
@@ -187,7 +211,26 @@ class Channel {
   _bindRemote(sock) {
     sock.on('data', (c) => {
       this.touch();
-      if (!this.sendDown(c)) {
+      const delayMs = this.rateBucket ? this.rateBucket.consume(c.length) : 0;
+      const ok = this.sendDown(c);
+      if (delayMs > 0 && !ok) {
+        sock.pause();
+        this.down.drain(() => {
+          if (this.dead || sock.destroyed) return;
+          this.rateTimer = setTimeout(() => {
+            this.rateTimer = null;
+            if (!this.dead && !sock.destroyed) sock.resume();
+          }, delayMs);
+          this.rateTimer.unref();
+        });
+      } else if (delayMs > 0) {
+        sock.pause();
+        this.rateTimer = setTimeout(() => {
+          this.rateTimer = null;
+          if (!this.dead && !sock.destroyed) sock.resume();
+        }, delayMs);
+        this.rateTimer.unref();
+      } else if (!ok) {
         sock.pause();
         const pauseAt = Date.now();
         this.down.drain(() => {
@@ -437,6 +480,7 @@ class Channel {
     clearTimeout(this.headerTimer);
     clearTimeout(this.handshakeTimer);
     clearTimeout(this.uplinkGraceTimer);
+    if (this.rateTimer) { clearTimeout(this.rateTimer); this.rateTimer = null; }
     if (this.cancelConnect) { const fn = this.cancelConnect; this.cancelConnect = null; fn(); }
     if (this.remote) this.remote.destroy();
     if (this.udp) this.udp.close();
@@ -478,4 +522,4 @@ registerInterval(() => {
   }
 }, 15000);
 
-module.exports = { Channel, registry, findUser, STAGE_REV };
+module.exports = { Channel, TokenBucket, registry, findUser, STAGE_REV };

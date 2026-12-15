@@ -1108,7 +1108,7 @@ async function handleRequest(req, res) {
     const accept = String(req.headers['accept'] || '');
     const secFetchDest = String(req.headers['sec-fetch-dest'] || '');
     if (!sessions.has(sid) && !paddedClient) {
-      if (secFetchDest === 'document' || accept.includes('text/html') || ACTIVE_SCANNER_UA_RE.test(ua)) {
+      if (secFetchDest === 'document' || accept.includes('text/html') || ACTIVE_SCANNER_UA_RE.test(ua) || query.includes('padding=')) {
         return respondJson(res, 404, { ok: false, error: 'not found' });
       }
     }
@@ -1160,7 +1160,7 @@ async function handleRequest(req, res) {
     res.setHeader('Content-Type', 'text/event-stream');
     res.statusCode = 200;
     res.flushHeaders();
-    const hsTimeout = s.wasAuth ? CFG.handshakeMs : (paddedClient ? Math.min(CFG.handshakeMs, 3000) : Math.min(CFG.handshakeMs, 1500));
+    const hsTimeout = s.wasAuth ? CFG.handshakeMs : (paddedClient ? Math.min(CFG.handshakeMs, 3000) : Math.min(CFG.handshakeMs, 500));
     const channel = new Channel(makeDown(res), label, ip, hsTimeout);
     channel.onAuth = () => {
       s.markAuth();
