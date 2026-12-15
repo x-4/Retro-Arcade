@@ -32,20 +32,27 @@ if (process.argv.includes('--healthcheck')) {
   const http = require('http');
   const fs = require('fs');
   const path = require('path');
-  const pi = process.argv.indexOf('--port');
-  let rawPort = (pi > 0 ? process.argv[pi + 1] : undefined) || process.env.PORT || '';
-  if (!rawPort && process.env.PORT_FILE) {
-    try { rawPort = fs.readFileSync(process.env.PORT_FILE, 'utf8').trim(); } catch {}
-  }
-  if (!rawPort) {
-    try {
-      const envText = fs.readFileSync(path.join(__dirname, '.env'), 'utf8');
-      const m = /^\s*(?:export\s+)?PORT\s*=\s*["']?(\d+)["']?/m.exec(envText);
-      if (m) rawPort = m[1];
-    } catch {}
-  }
-  const port = parseInt(rawPort || '8080', 10) || 8080;
-  const rawListen = (process.env.LISTEN || '').trim();
+  let dotEnvText = null;
+  const readDotEnvKey = (key) => {
+    if (dotEnvText === null) {
+      try { dotEnvText = fs.readFileSync(path.join(__dirname, '.env'), 'utf8'); } catch { dotEnvText = ''; }
+    }
+    if (!dotEnvText) return '';
+    const re = new RegExp(`^\\s*(?:export\\s+)?${key}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^#\\r\\n]*))`, 'm');
+    const m = re.exec(dotEnvText);
+    return m ? String(m[1] ?? m[2] ?? m[3] ?? '').trim() : '';
+  };
+  const resolveOpt = (flag, envKey) => {
+    const fi = process.argv.indexOf(flag);
+    let val = (fi > 0 ? process.argv[fi + 1] : undefined) || process.env[envKey] || '';
+    if (!val && process.env[envKey + '_FILE']) {
+      try { val = fs.readFileSync(process.env[envKey + '_FILE'], 'utf8').trim(); } catch {}
+    }
+    if (!val) val = readDotEnvKey(envKey);
+    return String(val || '').trim();
+  };
+  const port = parseInt(resolveOpt('--port', 'PORT') || '8080', 10) || 8080;
+  const rawListen = resolveOpt('--listen', 'LISTEN');
   const host = (!rawListen || rawListen === '0.0.0.0' || rawListen === '::') ? '127.0.0.1' : rawListen;
   const req = http.get({ host, port, path: '/healthz', timeout: 4000 }, (res) => {
     res.resume();

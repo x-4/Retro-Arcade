@@ -805,7 +805,6 @@ const packEndpointMeta = encodeAddrPort;
 module.exports = {
   ChunkList,
   DatagramRelay,
-  UdpAssoc: DatagramRelay,
   isPrivateIP,
   isTrustedEdgeRelayIp,
   isBlockedOutboundPort,

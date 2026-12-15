@@ -1,11 +1,11 @@
 {
   "name": "neon-pixel-arcade",
-  "version": "2.1.0",
-  "description": "Neon Pixel Retro Arcade Web Application (Snake, Breakout, Galaxy Invaders & Cyber Runner) with real-time sync engine",
+  "version": "2.2.0",
+  "description": "Neon Pixel 6-in-1 Retro Arcade Web Application (Neon Snake, Cyber Breakout, Galaxy Invaders, Cyber Runner, Neon Tetris & Cyber Pac-Maze) with real-time sync engine",
   "main": "index.js",
   "private": true,
   "engines": {
-    "node": ">=20.0.0"
+    "node": ">=18.0.0"
   },
   "scripts": {
     "start": "node index.js",

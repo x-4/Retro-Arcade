@@ -5,7 +5,7 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const { ROOT, CFG, INSTANCE_TAG, stateDir } = require('./config');
-const { stats, mixStageSeed } = require('./stats');
+const { stats } = require('./stats');
 
 const MAX_ENTRIES = 15;
 const RADIO_FILENAME = `radio-${INSTANCE_TAG.slice(0, 6)}.wav`;
@@ -315,7 +315,6 @@ function recordScore(game, name, score, ip) {
     if (list.length > MAX_ENTRIES) list.length = MAX_ENTRIES;
     if (rank > MAX_ENTRIES) rank = null;
   }
-  mixStageSeed(n, b.plays);
   bumpArcadeActivity(64, b.plays);
   scheduleSave();
   cachedPulseBuf = null;
@@ -372,7 +371,7 @@ function getPulse() {
   const dynSeed = (Math.imul(arcadeStageSeed ^ Math.floor(tSec / 3), 1664525) + 1013904223) >>> 0;
 
   return {
-    engine: `neon-arcade/2.1-${INSTANCE_TAG.slice(0, 4)}`,
+    engine: `neon-arcade/2.2-${INSTANCE_TAG.slice(0, 4)}`,
     ts: Date.now(),
     pulse: {
       phase,
@@ -421,7 +420,6 @@ function recordTelemetry(rawOrBytes, ip) {
     if (r.n > 40) return;
   }
   bumpArcadeActivity(bytes, 3);
-  mixStageSeed(bytes, arcadeStageSector);
   if (Buffer.isBuffer(rawOrBytes) && rawOrBytes.length <= 512) {
     try {
       const obj = JSON.parse(rawOrBytes.toString('utf8'));
@@ -485,7 +483,7 @@ function ensureRadioLoop() {
         }
         continue;
       }
-      stats.down += chunk.length;
+      stats.arcadeDown += chunk.length;
       try { client.write(chunk); } catch { radioClients.delete(client); }
     }
     if (radioClients.size === 0 && radioTimer) {
@@ -511,7 +509,7 @@ function startRadioStream(res) {
   res.statusCode = 200;
 
   res.write(WAV_HEADER);
-  stats.down += WAV_HEADER.length;
+  stats.arcadeDown += WAV_HEADER.length;
 
   radioClients.add(res);
   const cleanup = () => {

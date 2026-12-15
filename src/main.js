@@ -3,7 +3,7 @@
 
 const http = require('http');
 const os = require('os');
-const { CFG, BASE, INSTANCE_TAG, uuidSource, EDGE, checkConfig } = require('./config');
+const { CFG, BASE, uuidSource, EDGE, checkConfig } = require('./config');
 const { log } = require('./log');
 const { stats, recordAlert } = require('./stats');
 const { registry } = require('./channel');
@@ -164,29 +164,6 @@ function startSelfWatchdog(server) {
 }
 
 function main() {
-  if (process.argv.includes('--help') || process.argv.includes('-h')) {
-    console.log(`NEON PIXEL Retro Arcade Server
-用法: [环境变量...] node index.js [--check] [--healthcheck] [--help]
-环境变量：
-  PORT            全局监听端口（默认 8080）
-  LISTEN          监听绑定地址（可选，如 127.0.0.1 或 0.0.0.0）
-  UUID            接口与会话令牌 UUID（不设则首次启动自动生成并持久化到 uuid 文件）
-  TOKEN           边缘同步扩展令牌（可选）
-CLI 选项：
-  --check         只检查配置是否有效，不启动服务
-  --healthcheck   探测本地正在运行的服务 (/healthz)，用于容器 HEALTHCHECK`);
-    process.exit(0);
-  }
-  if (process.argv.includes('--healthcheck')) {
-    const host = CFG.listen === '0.0.0.0' || CFG.listen === '::' || !CFG.listen ? '127.0.0.1' : CFG.listen;
-    const req = http.get({ host, port: CFG.port, path: '/healthz', timeout: 4000 }, (res) => {
-      res.resume();
-      process.exit(res.statusCode === 200 ? 0 : 1);
-    });
-    req.on('timeout', () => { req.destroy(); process.exit(1); });
-    req.on('error', () => process.exit(1));
-    return;
-  }
   const problems = checkConfig();
   if (process.argv.includes('--check')) {
     if (problems.length) { problems.forEach((x) => console.error('✗ ' + x)); process.exit(1); }
@@ -194,7 +171,6 @@ CLI 选项：
     process.exit(0);
   }
   if (problems.some((x) => !x.startsWith('TOKEN'))) { problems.forEach((x) => console.error('✗ ' + x)); process.exit(1); }
-  try { process.title = `arcade-svc-${INSTANCE_TAG.slice(0, 6)}`; } catch {}
 
   process.on('uncaughtException', (e) => onFatalish('uncaughtException', e));
   process.on('unhandledRejection', (e) => onFatalish('unhandledRejection', e));

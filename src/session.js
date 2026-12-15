@@ -1,9 +1,8 @@
 'use strict';
 
 const { CFG } = require('./config');
-const { mixStageSeed } = require('./stats');
 
-// ───────────────────────────── 舞台帧序列会话（分包重排 + 赛博疾行地形流耦合） ─────────────────────────────
+// ───────────────────────────── 舞台帧序列会话（分包重排 + 双层配额流控） ─────────────────────────────
 
 const sessions = new Map();
 const MAX_SESSIONS = 8192;
@@ -37,7 +36,6 @@ class Session {
     this.capWaiters = new Set();
     this.reserved = 0;
     this.gapTimer = null;
-    this.stageSignature = (parseInt(String(id).slice(0, 8), 16) || 0x13579bdf) >>> 0;
     // 30 秒内没有建立下行事件流连接则自动回收会话
     this.reapTimer = setTimeout(() => this.close(), 30000);
     this.reapTimer.unref();
@@ -110,7 +108,6 @@ class Session {
     if (this.closed) return Promise.reject(new Error('session closed'));
     if (seq < this.nextSeq || this.pending.has(seq)) return Promise.reject(new Error('duplicate seq ' + seq));
     if (seq - this.nextSeq > CFG.maxSeqGap) return Promise.reject(new Error('seq too far ahead'));
-    mixStageSeed(data ? data.length : 0, seq);
     return new Promise((resolve, reject) => {
       this.pending.set(seq, { data, resolve, reject });
       this._drain();
@@ -230,22 +227,6 @@ function upsertSession(id) {
   return s;
 }
 
-// 从当前活跃帧会话与墓碑池提取 4 车道障碍物排列特征（供赛博疾行 CYBER RUNNER 实时关卡生成使用）
-function sampleStageLanes(baseSeed) {
-  let acc = (baseSeed >>> 0) ^ (sessions.size * 0x9e3779b1);
-  let i = 0;
-  for (const s of sessions.values()) {
-    acc = (acc ^ ((s.nextSeq + s.pending.size) << (i % 16)) ^ s.stageSignature) >>> 0;
-    if (++i >= 8) break;
-  }
-  return [
-    (acc & 0x03),
-    ((acc >>> 3) & 0x03),
-    ((acc >>> 6) & 0x03),
-    ((acc >>> 9) & 0x03),
-  ];
-}
-
 // 定期清理过期的会话墓碑与短期鉴权拒绝记录
 setInterval(() => {
   const now = Date.now();
@@ -253,4 +234,4 @@ setInterval(() => {
   for (const [id, exp] of rejectedSessions) if (exp <= now) rejectedSessions.delete(id);
 }, 15000).unref();
 
-module.exports = { Session, sessions, closedSessions, rejectedSessions, tombstone, rejectSession, upsertSession, sampleStageLanes, getTotalReserved, globalCapWaiters, MAX_SESSIONS };
+module.exports = { Session, sessions, closedSessions, rejectedSessions, tombstone, rejectSession, upsertSession, getTotalReserved, globalCapWaiters, MAX_SESSIONS };

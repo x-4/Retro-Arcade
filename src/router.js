@@ -535,7 +535,7 @@ setInterval(() => {
       if (!res.destroyed && !res.writableEnded) { try { res.destroy(); } catch {} }
       continue;
     }
-    stats.down += frame.length;
+    stats.arcadeDown += frame.length;
     try { res.write(frame); } catch { sseClients.delete(res); }
   }
 }, 3000).unref();
@@ -558,7 +558,7 @@ async function handleArcadeApi(req, res, pathname, query) {
     res.statusCode = 200;
     res.flushHeaders();
     const firstFrame = Buffer.concat([Buffer.from('data: '), getPulseBuffer(), Buffer.from('\n\n')]);
-    stats.down += firstFrame.length;
+    stats.arcadeDown += firstFrame.length;
     try { res.write(firstFrame); } catch {}
     sseClients.add(res);
     onGone(req, res, () => sseClients.delete(res));

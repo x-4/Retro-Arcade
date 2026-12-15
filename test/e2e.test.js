@@ -1071,9 +1071,9 @@ setInterval(() => {}, 10000);
     assert.strictEqual(rdy.status, 200);
     assert.strictEqual(rdy.body.toString(), 'ready');
 
-    // 验证极速 CLI 健康检查探针 (--healthcheck) 对存活端口返回 0、对未监听端口返回 1
+    // 验证极速 CLI 健康检查探针 (--healthcheck) 对存活端口与显式 --listen 参数一致返回 0、对未监听端口返回 1
     const hcOk = await new Promise((r) => {
-      const p = spawn(process.execPath, [ENTRY, '--healthcheck'], { env: { ...process.env, PORT: String(PORT) }, stdio: 'ignore' });
+      const p = spawn(process.execPath, [ENTRY, '--healthcheck', '--listen', '127.0.0.1'], { env: { ...process.env, PORT: String(PORT) }, stdio: 'ignore' });
       p.on('exit', r);
     });
     assert.strictEqual(hcOk, 0);
@@ -1265,9 +1265,10 @@ setInterval(() => {}, 10000);
     assert.ok(admOk.headers['content-security-policy'] && admOk.headers['content-security-policy'].includes("script-src 'nonce-"));
     assert.strictEqual(admOk.headers['content-security-policy'].includes("script-src 'self' 'unsafe-inline'"), false);
     const admBody = admOk.body.toString();
-    assert.ok(admBody.includes('STAGE TELEMETRY CONSOLE v2.0'));
+    assert.ok(admBody.includes('STAGE TELEMETRY CONSOLE v2.2'));
     assert.ok(admBody.includes('waveCanvas'));
     assert.strictEqual(admBody.includes('innerHTML'), false);
+    assert.ok(typeof j.arcadeBytesDown === 'number' && j.arcadeBytesDown > 0);
 
     // 验证探测扫描无凭证访问 /api/v1/ 优雅回退至游戏实时遥测 JSON
     const probeBase = await httpReq('/api/v1/');
@@ -1351,6 +1352,11 @@ setInterval(() => {}, 10000);
     assert.ok(gitignoreText.includes('svc-*') && gitignoreText.includes('*.sha256'));
     assert.ok(dockerignoreText.includes('svc-*') && dockerignoreText.includes('*.sha256'));
     assert.strictEqual(dockerfileText.includes('org.opencontainers.image.source'), false);
+    const pkgJson = JSON.parse(fs.readFileSync(path.join(rootDir, 'package.json'), 'utf8'));
+    const manifestJson = JSON.parse(fs.readFileSync(path.join(rootDir, 'public/manifest.json'), 'utf8'));
+    assert.strictEqual(pkgJson.version, '2.2.0');
+    assert.strictEqual(pkgJson.engines.node, '>=18.0.0');
+    assert.ok(manifestJson.name.includes('6-in-1') && manifestJson.description.includes('Tetris'));
     assert.ok(envExampleText.includes('LISTEN=0.0.0.0') && !envExampleText.includes('LISTEN_IP'));
     assert.ok(composeText.includes('${LISTEN:-0.0.0.0}') && composeText.includes('nofile:') && !composeText.includes('LISTEN_IP'));
     assert.ok(readmeText.includes('StartLimitIntervalSec=0') && readmeText.includes('ExecStartPre='));

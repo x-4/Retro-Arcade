@@ -180,7 +180,7 @@ function stageToken(key) {
   return val;
 }
 
-// 状态目录：优先使用已挂载的持久化缓存卷 .cache-sync，兼容宿主机根目录与只读容器 /tmp 回退
+// 状态目录：统一优先收敛至 .cache-sync 持久化目录，兼容宿主机根目录只读回退与容器 /tmp 回退
 let _stateDir;
 function stateDir() {
   if (CFG.stateDir) {
@@ -188,9 +188,7 @@ function stateDir() {
   }
   if (_stateDir !== undefined) return _stateDir;
   const cacheSync = path.join(ROOT, '.cache-sync');
-  const candidates = fs.existsSync(cacheSync)
-    ? [cacheSync, ROOT, path.join(os.tmpdir(), 'neon-arcade')]
-    : [ROOT, cacheSync, path.join(os.tmpdir(), 'neon-arcade')];
+  const candidates = [cacheSync, ROOT, path.join(os.tmpdir(), 'neon-arcade')];
   for (const d of candidates.filter(Boolean)) {
     try { fs.mkdirSync(d, { recursive: true }); fs.accessSync(d, fs.constants.W_OK); return (_stateDir = d); } catch {}
   }
@@ -252,10 +250,14 @@ const USERS = [];
 function loadOrCreateInstanceSeed() {
   const dir = stateDir();
   const seedFile = dir && path.join(dir, '.svc-instance-seed');
-  if (seedFile) {
+  const legacySeed = (!CFG.stateDir && dir === path.join(ROOT, '.cache-sync')) ? path.join(ROOT, '.svc-instance-seed') : null;
+  for (const f of [seedFile, legacySeed].filter(Boolean)) {
     try {
-      const existing = fs.readFileSync(seedFile, 'utf8').trim();
-      if (/^[0-9a-f]{32,}$/i.test(existing)) return existing;
+      const existing = fs.readFileSync(f, 'utf8').trim();
+      if (/^[0-9a-f]{32,}$/i.test(existing)) {
+        if (f === legacySeed && seedFile) writeSecretAtomicSync(seedFile, existing + '\n');
+        return existing;
+      }
     } catch {}
   }
   const fresh = crypto.randomBytes(16).toString('hex');

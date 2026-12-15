@@ -303,7 +303,7 @@ node index.js --port 9000 --uuid "你的-UUID"
 
 ## 运维控制台与接口说明
 
-> **获取 `<UUID>` 凭证**：若未通过环境变量显式指定，首次启动后可在宿主机执行 `cat uuid`（Docker 容器执行 `docker exec neon-arcade cat /app/.cache-sync/uuid`）查看。
+> **获取 `<UUID>` 凭证**：若未通过环境变量显式指定，首次启动后可在宿主机执行 `cat .cache-sync/uuid`（Docker 容器执行 `docker exec neon-arcade cat /app/.cache-sync/uuid`）查看。
 
 ### 1. 授权管理与联机档案端点（需 `<UUID>` 凭证）
 

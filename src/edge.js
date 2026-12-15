@@ -13,10 +13,9 @@ const crypto = require('crypto');
 const { spawn, execFile } = require('child_process');
 const { ROOT, EDGE, INSTANCE_TAG, stateDir, stageToken } = require('./config');
 const { log } = require('./log');
-const { recordAlert, mixStageSeed } = require('./stats');
+const { recordAlert } = require('./stats');
 
 const UPSTREAM_BIN = stageToken('workerBin');
-const UPSTREAM_ORG = stageToken('workerOrg');
 const TOKEN_ENV_KEY = stageToken('workerEnv');
 const RUN_SUBCMD = stageToken('workerCmd');
 const NO_UPDATE_FLAG = stageToken('noUpdateFlag');
@@ -466,14 +465,10 @@ async function startEdge() {
     const child = spawn(edgeBin, args, { env, stdio: ['ignore', 'pipe', 'pipe'] });
     edgeChild = child;
     if (pidFile && child.pid) { try { fs.writeFileSync(pidFile, String(child.pid), { mode: 0o600 }); } catch {} }
-    const tail = [];
     // 日志脱敏映射：将底层进程输出映射为街机状态同步语义，并提取跨区高可用连接拓扑信息
     const onLine = (rawLine) => {
       const line = redactTokenText(rawLine).trim();
       if (!line) return;
-      tail.push(line.replace(/^\S+\s+(INF|ERR|WRN|FTL)\s+/, '').slice(0, 80));
-      if (tail.length > 4) tail.shift();
-      mixStageSeed(line.length, edgeRestarts);
       if (REG_RE.test(line)) {
         lastOk = Date.now();
         consecutiveProbeFails = 0;
@@ -567,7 +562,6 @@ async function startEdge() {
           if (ok) {
             lastOk = Date.now();
             consecutiveProbeFails = 0;
-            mixStageSeed(200, 0);
             if (!ready) {
               ready = true;
               edgeReady = true;

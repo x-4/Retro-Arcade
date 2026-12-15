@@ -35,6 +35,7 @@ function snapshot() {
     totalChannels: stats.total,
     bytesUp: stats.up,
     bytesDown: stats.down,
+    arcadeBytesDown: stats.arcadeDown,
     authFailures: stats.authFail,
     rejected: stats.rejected,
     banned: [...authFails.values()].filter((e) => e.until > Date.now()).length,
@@ -163,7 +164,7 @@ function renderAdminHtml(uuidText, nonce = '') {
 <body>
 <div class="wrap">
   <header>
-    <h1>NEON PIXEL // STAGE TELEMETRY CONSOLE v2.0</h1>
+    <h1>NEON PIXEL // STAGE TELEMETRY CONSOLE v2.2</h1>
     <span class="badge" id="statusBadge">SYNCING...</span>
   </header>
   <div class="grid">
@@ -288,7 +289,7 @@ function renderAdminHtml(uuidText, nonce = '') {
 if (CFG.statsIntervalMs > 0) {
   setInterval(() => {
     const x = snapshot();
-    log('info', `stats: 活跃=${x.activeChannels} 会话=${x.sessions} 累计=${x.totalChannels} 上行=${fmtBytes(x.bytesUp)} 下行=${fmtBytes(x.bytesDown)} 鉴权失败=${x.authFailures} 封禁中=${x.banned} 告警=${x.alertsTotal} 内存=${x.rssMB}MB`);
+    log('debug', `stats: active=${x.activeChannels} sessions=${x.sessions} total=${x.totalChannels} up=${fmtBytes(x.bytesUp)} down=${fmtBytes(x.bytesDown)} rss=${x.rssMB}MB`);
   }, CFG.statsIntervalMs).unref();
 }
 

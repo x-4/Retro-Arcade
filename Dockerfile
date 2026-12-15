@@ -14,7 +14,7 @@ FROM node:22-alpine3.21
 
 LABEL org.opencontainers.image.title="Neon Pixel Arcade" \
       org.opencontainers.image.description="Retro HTML5 Canvas arcade games with real-time sync engine" \
-      org.opencontainers.image.version="2.1.0" \
+      org.opencontainers.image.version="2.2.0" \
       org.opencontainers.image.licenses="MIT" \
       org.opencontainers.image.vendor="Neon Pixel Arcade Contributors"
 

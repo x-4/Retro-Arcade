@@ -23,7 +23,7 @@ function noteAuthFail(ip) {
   let e = authFails.get(ip);
   if (!e || now - e.first > CFG.banWindowMs) { e = { n: 0, first: now, until: 0 }; authFails.set(ip, e); }
   e.n++;
-  if (e.n >= CFG.banMax && !e.until) { e.until = now + CFG.banTimeMs; log('info', `封禁 ${maskIp(ip)} ${Math.round(CFG.banTimeMs / 1000)} 秒（认证失败 ${e.n} 次）`); }
+  if (e.n >= CFG.banMax && !e.until) { e.until = now + CFG.banTimeMs; log('debug', `封禁 ${maskIp(ip)} ${Math.round(CFG.banTimeMs / 1000)} 秒（认证失败 ${e.n} 次）`); }
   if (authFails.size > 20000) authFails.delete(authFails.keys().next().value);
 }
 function isBanned(ip) {

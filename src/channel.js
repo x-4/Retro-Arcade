@@ -4,7 +4,7 @@
 const crypto = require('crypto');
 const { CFG, USERS } = require('./config');
 const { log } = require('./log');
-const { stats, mixStageSeed } = require('./stats');
+const { stats } = require('./stats');
 const { noteAuthFail } = require('./security');
 const { ChunkList, DatagramRelay, unpackEndpointMeta, packEndpointMeta, waitDrain, connectTcp } = require('./netutil');
 
@@ -66,7 +66,6 @@ class Channel {
       clearTimeout(this.headerTimer);
       if (chunk && chunk.length) {
         stats.down += chunk.length;
-        mixStageSeed(chunk.length, 1);
         this.downCount++;
         const w1 = this.down.write(STAGE_ACK);
         const w2 = this.down.write(chunk);
@@ -76,7 +75,6 @@ class Channel {
     }
     if (!chunk || !chunk.length) return true;
     stats.down += chunk.length;
-    mixStageSeed(chunk.length, 1);
     this.downCount++;
     return this.down.write(chunk);
   }
@@ -93,7 +91,6 @@ class Channel {
     }
     const totalLen = headBuf.length + bodyBuf.length;
     stats.down += totalLen;
-    mixStageSeed(totalLen, 1);
     this.downCount++;
     const w1 = this.down.write(headBuf);
     const w2 = this.down.write(bodyBuf);
@@ -104,7 +101,6 @@ class Channel {
     if (this.dead) throw new Error('channel closed');
     this.touch();
     stats.up += chunk.length;
-    mixStageSeed(chunk.length, this.mux.size);
     if (this.state === 'stream') return this._writeRemote(chunk);
     this.rx.push(chunk);
     if (this.state === 'init') {
@@ -457,4 +453,4 @@ setInterval(() => {
   }
 }, 15000).unref();
 
-module.exports = { Channel, registry, findUser, STAGE_REV, PROTO_VERSION: STAGE_REV };
+module.exports = { Channel, registry, findUser, STAGE_REV };
