@@ -78,6 +78,7 @@ function computeMemoryProfile(availMB) {
       ? Math.min(64 * 1024 * 1024, Math.max(16 * 1024 * 1024, Math.floor(availMB * 0.14) * 1048576))
       : 128 * 1024 * 1024,
     maxChannels: isCompact ? 1024 : 4096,
+    maxOutboundFds: isCompact ? 768 : 8192,
     maxMux: isCompact ? 64 : 256,
     maxMuxQueueBytes: isCompact ? 128 * 1024 : 512 * 1024,
     h2MaxSessionMemory: isCompact ? 64 : 256,
@@ -105,6 +106,7 @@ const CFG = {
   logLevel: 'info',
   connectTimeoutMs: 10000,
   maxChannels: MEM_PROFILE.maxChannels,
+  maxOutboundFds: MEM_PROFILE.maxOutboundFds,
   h2MaxSessionMemory: MEM_PROFILE.h2MaxSessionMemory,
   availMemMB: MEM_PROFILE.availMemMB,
   isCompactMem: MEM_PROFILE.isCompact,

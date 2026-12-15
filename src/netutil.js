@@ -605,6 +605,21 @@ const DANGEROUS_OUTBOUND_PORTS = new Set([
 ]);
 const DANGEROUS_UDP_ONLY_PORTS = new Set([1900, 11211]);
 
+// 全局出站套接字句柄水位保护：确保小配额容器环境始终为主监听器与 /healthz 本地自检预留安全句柄余量
+let activeOutboundFds = 0;
+function getActiveOutboundFds() { return activeOutboundFds; }
+function trackOutboundFd(emitter) {
+  activeOutboundFds++;
+  let released = false;
+  const dec = () => {
+    if (released) return;
+    released = true;
+    activeOutboundFds = Math.max(0, activeOutboundFds - 1);
+  };
+  emitter.once('close', dec);
+  return dec;
+}
+
 function isBlockedOutboundPort(port, isUdp = false) {
   const p = Number(port);
   if (!Number.isInteger(p) || p < 1 || p > 65535) return true;
@@ -616,6 +631,9 @@ function isBlockedOutboundPort(port, isUdp = false) {
 async function connectTcp(host, port, onCancelRegister) {
   if (isBlockedOutboundPort(port, false)) {
     throw new Error('blocked dangerous outbound port ' + port);
+  }
+  if (activeOutboundFds >= (CFG.maxOutboundFds ?? 4096)) {
+    throw new Error('outbound fd limit reached');
   }
   const check = (ip) => {
     if (CFG.blockPrivate && isPrivateIP(ip)) return new Error('blocked private address ' + ip);
@@ -676,6 +694,7 @@ async function connectTcp(host, port, onCancelRegister) {
         settled = true;
         sock.removeListener('error', onErr);
         cleanupAll(sock);
+        trackOutboundFd(sock);
         sock.setNoDelay(true);
         sock.setKeepAlive(true, 30000);
         const cacheEntry = dnsCache.get(host);
@@ -737,7 +756,11 @@ class DatagramRelay {
   _sock(family) {
     let s = this.socks[family];
     if (s) return s;
+    if (activeOutboundFds >= (CFG.maxOutboundFds ?? 4096)) {
+      throw new Error('outbound fd limit reached');
+    }
     s = dgram.createSocket(family === 6 ? 'udp6' : 'udp4');
+    trackOutboundFd(s);
     s.on('message', (msg, rinfo) => {
       if (!this.closed) {
         this.lastActive = Date.now();
@@ -817,6 +840,7 @@ module.exports = {
   lookupAll,
   resolveHost,
   connectTcp,
+  getActiveOutboundFds,
   queryDohMulti,
   getDohHealth,
   dohAgent,

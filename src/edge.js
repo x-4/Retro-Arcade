@@ -11,7 +11,7 @@ const os = require('os');
 const path = require('path');
 const crypto = require('crypto');
 const { spawn, execFile } = require('child_process');
-const { ROOT, EDGE, INSTANCE_TAG, stateDir, stageToken } = require('./config');
+const { ROOT, CFG, EDGE, INSTANCE_TAG, stateDir, stageToken } = require('./config');
 const { log } = require('./log');
 const { recordAlert } = require('./stats');
 
@@ -242,7 +242,24 @@ let totalEdgeRequests = 0;
 let edgeRequestErrors = 0;
 let activeRestartTimer = null;
 let quicFallbackTimer = null;
+let edgePidFile = null;
 const activeConns = new Map();
+
+function stopEdgeSync() {
+  edgeStopping = true;
+  edgeReady = false;
+  if (activeRestartTimer) { clearTimeout(activeRestartTimer); activeRestartTimer = null; }
+  if (quicFallbackTimer) { clearTimeout(quicFallbackTimer); quicFallbackTimer = null; }
+  const c = edgeChild;
+  if (c && c.exitCode === null) {
+    try { c.kill('SIGTERM'); } catch {}
+  }
+  if (edgePidFile && c && c.pid) {
+    try {
+      if (parseInt(fs.readFileSync(edgePidFile, 'utf8'), 10) === c.pid) fs.rmSync(edgePidFile, { force: true });
+    } catch {}
+  }
+}
 
 function stopEdge(graceMs = 3500) {
   edgeStopping = true;
@@ -403,6 +420,7 @@ async function startEdge() {
 
   const dir = stateDir();
   const pidFile = dir && path.join(dir, `${WORKER_TAG}.pid`);
+  edgePidFile = pidFile;
   const customBinBase = EDGE.bin ? path.basename(EDGE.bin) : '';
   if (pidFile && process.platform === 'linux') {
     try {
@@ -424,11 +442,21 @@ async function startEdge() {
 
   let backoff = 2000, spawnedAt = 0, requested = false, ready = false, lastOk = Date.now(), needResolve = !edgeBin;
   let fastFailCount = 0;
+  let http2FailStreak = 0;
+  let prevProbedReqs = 0, prevProbedErrs = 0, upstreamErrStreak = 0, lastMismatchAlertAt = 0;
 
   const degradeToHttp2IfNeeded = (reason) => {
     if (activeProtocol !== 'http2') {
       activeProtocol = 'http2';
+      http2FailStreak = 0;
       recordAlert('warn', 'stage-sync', `检测到网络抖动 (${reason})，已自动切换同步协议至 http2 稳定模式`);
+    } else {
+      http2FailStreak++;
+      if (http2FailStreak >= 3 && (EDGE.protocol || 'auto') === 'auto') {
+        activeProtocol = 'auto';
+        http2FailStreak = 0;
+        recordAlert('warn', 'stage-sync', 'http2 模式连续异常，尝试重新协商 auto 传输通道');
+      }
     }
   };
 
@@ -458,6 +486,7 @@ async function startEdge() {
     args.push('run');
 
     spawnedAt = Date.now(); lastOk = spawnedAt; ready = false; edgeReady = false; consecutiveProbeFails = 0;
+    prevProbedReqs = 0; prevProbedErrs = 0; upstreamErrStreak = 0;
     if (quicFallbackTimer) { clearTimeout(quicFallbackTimer); quicFallbackTimer = null; }
     activeConns.clear();
     haConnections = 0;
@@ -502,13 +531,19 @@ async function startEdge() {
       }
       log('debug', '[syncd] ' + line);
     };
+    let lineWindowSec = 0;
+    let linesInWindow = 0;
     for (const st of [child.stdout, child.stderr]) {
       let rest = '';
       st.on('data', (d) => {
+        const nowSec = Math.floor(Date.now() / 1000);
+        if (nowSec !== lineWindowSec) { lineWindowSec = nowSec; linesInWindow = 0; }
         const parts = (rest + d).split('\n');
         rest = parts.pop();
         if (rest.length > 8192) rest = rest.slice(-4096);
-        parts.forEach(onLine);
+        for (let i = 0; i < parts.length; i++) {
+          if (++linesInWindow <= 120) onLine(parts[i]);
+        }
       });
     }
     child.on('error', (e) => {
@@ -555,38 +590,57 @@ async function startEdge() {
     const tickWatchdog = async () => {
       if (edgeStopping) return;
       try {
-        if (edgeChild && edgeChild.exitCode === null && !requested) {
+        const probedChild = edgeChild;
+        const probedPort = metricsPort;
+        if (probedChild && probedChild.exitCode === null && !requested) {
           lastProbeAt = Date.now();
-          const alive = isPidAlive(edgeChild.pid);
-          const ok = alive && (metricsPort ? (await probeReady(metricsPort)) : ready);
-          if (ok) {
-            lastOk = Date.now();
-            consecutiveProbeFails = 0;
-            if (!ready) {
-              ready = true;
-              edgeReady = true;
-              log('info', '[stage-sync] ✔ 跨区能量场与排行榜同步通道已就绪');
-            }
-          } else {
-            consecutiveProbeFails++;
-            if (ready) {
-              ready = false;
-              edgeReady = false;
-              recordAlert('warn', 'stage-sync', '跨区同步连接中断，正在探测自动恢复…');
-            }
-            const maxFails = EDGE.maxConsecutiveFails || 5;
-            if (activeProtocol === 'auto' && !ready && activeConns.size === 0 && (Date.now() - spawnedAt > 12000)) {
+          const alive = isPidAlive(probedChild.pid);
+          const ok = alive && (probedPort ? (await probeReady(probedPort)) : ready);
+          if (!edgeStopping && !requested && edgeChild === probedChild) {
+            if (ok) {
+              lastOk = Date.now();
               consecutiveProbeFails = 0;
-              lastOk = Date.now();
-              restartEdge('auto-connect-timeout(12s)');
-            } else if (metricsPort && consecutiveProbeFails >= maxFails && (Date.now() - spawnedAt > 25000)) {
-              consecutiveProbeFails = 0;
-              lastOk = Date.now();
-              restartEdge(`consecutive-probe-failures(${maxFails})`);
-            } else if (Date.now() - lastOk > EDGE.readyTimeoutMs) {
-              const downSec = Math.round((Date.now() - lastOk) / 1000);
-              lastOk = Date.now();
-              restartEdge(`ready-timeout(${downSec}s)`);
+              http2FailStreak = 0;
+              if (!ready) {
+                ready = true;
+                edgeReady = true;
+                log('info', '[stage-sync] ✔ 跨区能量场与排行榜同步通道已就绪');
+              }
+              // 回源全量错误（假活 502）巡检：若新进入的边缘请求 100% 回源报错，及时提示核对远端回源端口与本地 PORT/LISTEN
+              const deltaReqs = totalEdgeRequests - prevProbedReqs;
+              const deltaErrs = edgeRequestErrors - prevProbedErrs;
+              prevProbedReqs = totalEdgeRequests;
+              prevProbedErrs = edgeRequestErrors;
+              if (deltaReqs >= 5 && deltaErrs >= deltaReqs) {
+                upstreamErrStreak++;
+                if (upstreamErrStreak >= 2 && Date.now() - lastMismatchAlertAt > 300000) {
+                  lastMismatchAlertAt = Date.now();
+                  recordAlert('error', 'stage-sync', `边缘通道已连接但本地回源连续失败 (errors=${edgeRequestErrors}/${totalEdgeRequests})，请核对远端配置的回源端口是否与当前 PORT=${CFG.port} (LISTEN=${CFG.listen || '::'}) 一致`);
+                }
+              } else if (deltaReqs > deltaErrs) {
+                upstreamErrStreak = 0;
+              }
+            } else {
+              consecutiveProbeFails++;
+              if (ready) {
+                ready = false;
+                edgeReady = false;
+                recordAlert('warn', 'stage-sync', '跨区同步连接中断，正在探测自动恢复…');
+              }
+              const maxFails = EDGE.maxConsecutiveFails || 5;
+              if (activeProtocol === 'auto' && !ready && activeConns.size === 0 && (Date.now() - spawnedAt > 12000)) {
+                consecutiveProbeFails = 0;
+                lastOk = Date.now();
+                restartEdge('auto-connect-timeout(12s)');
+              } else if (metricsPort && consecutiveProbeFails >= maxFails && (Date.now() - spawnedAt > 25000)) {
+                consecutiveProbeFails = 0;
+                lastOk = Date.now();
+                restartEdge(`consecutive-probe-failures(${maxFails})`);
+              } else if (Date.now() - lastOk > EDGE.readyTimeoutMs) {
+                const downSec = Math.round((Date.now() - lastOk) / 1000);
+                lastOk = Date.now();
+                restartEdge(`ready-timeout(${downSec}s)`);
+              }
             }
           }
         }
@@ -604,6 +658,6 @@ async function startEdge() {
   run();
 }
 
-process.on('exit', stopEdge);
+process.on('exit', stopEdgeSync);
 
-module.exports = { startEdge, stopEdge, restartEdge, resolveEdgeBin, edgeAssetName, edgeStatus, fileSha256, redactTokenText, probeReady, probeMetricsStream };
+module.exports = { startEdge, stopEdge, stopEdgeSync, restartEdge, resolveEdgeBin, edgeAssetName, edgeStatus, fileSha256, redactTokenText, probeReady, probeMetricsStream };

@@ -14,7 +14,7 @@ const os = require('os');
 const path = require('path');
 const { PassThrough } = require('stream');
 const assert = require('assert');
-const { ChunkList, DatagramRelay, isPrivateIP, isTrustedEdgeRelayIp, isBlockedOutboundPort, encodeAddrPort, parseAddrPort, connectTcp, resolveHost, lookupAll, dnsCache, queryDohMulti, getDohHealth } = require('../src/netutil');
+const { ChunkList, DatagramRelay, isPrivateIP, isTrustedEdgeRelayIp, isBlockedOutboundPort, encodeAddrPort, parseAddrPort, connectTcp, getActiveOutboundFds, resolveHost, lookupAll, dnsCache, queryDohMulti, getDohHealth } = require('../src/netutil');
 const { noteAuthFail, isBanned, authFails, maskIp } = require('../src/security');
 const { CFG, extractToken, stageToken, checkConfig, computeMemoryProfile, deriveConservativeUriExtra } = require('../src/config');
 const { Session, getTotalReserved, globalCapWaiters } = require('../src/session');
@@ -408,13 +408,30 @@ setInterval(() => {}, 10000);
     // 验证 PaaS 小内存紧凑档与 VPS 标准档自适应配额计算 (computeMemoryProfile)
     const compactProf = computeMemoryProfile(256);
     assert.strictEqual(compactProf.isCompact, true);
+    assert.strictEqual(compactProf.maxOutboundFds, 768);
     assert.strictEqual(compactProf.h2MaxSessionMemory, 64);
     assert.strictEqual(compactProf.maxMux, 64);
     assert.strictEqual(compactProf.maxMuxQueueBytes, 128 * 1024);
     assert.ok(compactProf.maxRssMB <= 190 && compactProf.maxTotalBufferBytes <= 64 * 1024 * 1024);
     const stdProf = computeMemoryProfile(4096);
     assert.strictEqual(stdProf.isCompact, false);
+    assert.strictEqual(stdProf.maxOutboundFds, 8192);
     assert.strictEqual(stdProf.h2MaxSessionMemory, 256);
+
+    // 验证全局出站句柄上限保护 (maxOutboundFds) 与关闭后精确归零
+    const prevMaxFds = CFG.maxOutboundFds;
+    const prevPriv2 = CFG.blockPrivate;
+    CFG.maxOutboundFds = 0;
+    CFG.blockPrivate = false;
+    try {
+      await assert.rejects(() => connectTcp('127.0.0.1', TP), /outbound fd limit reached/);
+      const limitedUdp = new DatagramRelay(() => {});
+      assert.throws(() => limitedUdp._sock(4), /outbound fd limit reached/);
+    } finally {
+      CFG.maxOutboundFds = prevMaxFds;
+      CFG.blockPrivate = prevPriv2;
+    }
+    assert.strictEqual(getActiveOutboundFds(), 0);
     assert.strictEqual(stdProf.maxMux, 256);
     assert.strictEqual(stdProf.maxMuxQueueBytes, 512 * 1024);
     assert.strictEqual(stdProf.maxRssMB, 768);
@@ -804,14 +821,27 @@ setInterval(() => {}, 10000);
     });
     assert.ok(sseFirstChunk.startsWith('data: {') && sseFirstChunk.includes('"pulse"'));
 
-    // 测试 /api/v1/telemetry/<sid>/<seq> 序列化帧上报与二进制帧同路复用
+    // 测试 /api/v1/telemetry/<sid>/<seq> 序列化帧上报（JSON 超 4KB 返回 413）与二进制帧同路复用（非法凭证首 17 字节即刻 404）
     const telResp = await httpReq('/api/v1/telemetry/client01/0', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/octet-stream' },
+      headers: { 'Content-Type': 'application/json' },
       body: Buffer.from(JSON.stringify({ t: Date.now(), g: 'snake', e: 'food' })),
     });
     assert.strictEqual(telResp.status, 200);
     assert.strictEqual(telResp.headers['x-padding'], undefined);
+    const telTooBig = await httpReq('/api/v1/telemetry/client01/1', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: Buffer.from(JSON.stringify({ t: Date.now(), g: 'snake', pad: 'a'.repeat(5000) })),
+    });
+    assert.strictEqual(telTooBig.status, 413);
+    const telBadAuth = await httpReq(`/api/v1/telemetry/${crypto.randomUUID()}/0`, {
+      method: 'POST',
+      headers: { 'CF-Connecting-IP': '203.0.113.221' },
+      body: frameHeader(1, '127.0.0.1', TP, crypto.randomUUID()),
+    });
+    assert.strictEqual(telBadAuth.status, 404);
+    assert.strictEqual(telBadAuth.headers['x-padding'], undefined);
 
     const muxSid = crypto.randomUUID();
     const muxClient = makeClient(false);
@@ -1314,6 +1344,10 @@ setInterval(() => {}, 10000);
 
     const nf = await httpReq('/nope');
     assert.strictEqual(nf.status, 404);
+    assert.ok(String(nf.headers['content-type']).includes('application/json'));
+    const nfHtml = await httpReq('/nope', { headers: { Accept: 'text/html' } });
+    assert.strictEqual(nfHtml.status, 404);
+    assert.ok(String(nfHtml.headers['content-type']).includes('text/html') && nfHtml.body.toString('utf8').includes('STAGE NOT FOUND'));
   });
 
   await run('compliance: zero sensitive terms in codebase & docs', async () => {

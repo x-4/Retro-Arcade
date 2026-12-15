@@ -10,7 +10,7 @@ const { registry } = require('./channel');
 const { sessions, closedSessions } = require('./session');
 const { dnsCache } = require('./netutil');
 const { createServer } = require('./server');
-const { startEdge, stopEdge } = require('./edge');
+const { startEdge, stopEdge, stopEdgeSync } = require('./edge');
 const { flushBoardSync } = require('./arcade');
 
 const errTimes = [];
@@ -21,6 +21,7 @@ function onFatalish(kind, e) {
   while (errTimes.length && now - errTimes[0] > 60000) errTimes.shift();
   if (errTimes.length > 20) {
     recordAlert('error', 'process-guard', '1 分钟内未捕获异常超过 20 次，保存数据并触发重启恢复');
+    stopEdgeSync();
     flushBoardSync();
     process.exit(1);
   }
@@ -157,6 +158,7 @@ function startSelfWatchdog(server) {
     recordAlert('warn', 'selfcheck', `本地回环存活探测失败 (#${stats.selfCheckFails}): ${reason}`);
     if (stats.selfCheckFails >= 3) {
       recordAlert('error', 'selfcheck', '连续 3 次本地存活探测失败，保存排行榜并退出以触发守护重启');
+      stopEdgeSync();
       flushBoardSync();
       process.exit(1);
     }
@@ -190,6 +192,12 @@ function main() {
     console.log(`凭证:   已加载 (${srcNote})`);
     if (EDGE.enabled) {
       console.log(`边缘同步: 已启用 (实例 ${EDGE.nodeId})`);
+      if (!['', '::', '0.0.0.0', '127.0.0.1', '::1'].includes(CFG.listen)) {
+        recordAlert('warn', 'stage-sync', `当前 LISTEN=${CFG.listen} 非通配或回环地址，若远端配置回源 localhost/127.0.0.1 可能无法连通`);
+      }
+      if (CFG.port !== 8080) {
+        log('info', `[stage-sync] 提示: 当前监听非默认端口 PORT=${CFG.port}，请确认远端控制台回源端口与其一致`);
+      }
     } else if (EDGE.error) {
       console.log('边缘同步: 未启用 — ' + EDGE.error);
     }

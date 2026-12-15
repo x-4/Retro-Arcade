@@ -207,10 +207,10 @@ docker run -d \
 本项目原生适配基于 Dockerfile 或 Node.js Buildpack 的各类云原生容器平台：
 
 1. **构建与启动命令**：
-   - Dockerfile 模式：直接识别仓库根目录 `Dockerfile`，无需额外参数。
+   - Dockerfile 模式：直接识别仓库根目录 `Dockerfile`（若无需启用 `TOKEN`，可传构建参数 `PREINSTALL_SYNC=0` 生成零外部二进制的纯 JS 精简镜像）。
    - Node Buildpack 模式：构建命令留空（零依赖），启动命令填写 `npm start`（即 `node index.js`）。
 2. **环境变量建议**：
-   - `PORT`：平台通常自动注入，服务会自动读取并绑定（无需手动干预）。
+   - `PORT`：平台通常自动注入，服务会自动读取并绑定；若同时启用 `TOKEN`，请确保远端控制台中配置的本地回源端口与实际 `PORT` 一致。
    - `UUID`：**强烈建议在平台环境变量面板中显式填写一个固定标准 UUID**（可通过 `uuidgen` 或 `node -e "console.log(crypto.randomUUID())"` 生成），确保无状态实例重建或扩缩容后管理凭证恒定不变。
    - `TOKEN`：按需选填跨区同步扩展令牌；留空则直接通过平台自带的 HTTPS 域名对外提供完整服务。
 3. **探针与资源适配**：

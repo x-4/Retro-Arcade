@@ -142,11 +142,10 @@
 
   function sendTelemetryFrame(evt, payload) {
     const seq = telemetrySeq++;
-    const pad = 'X'.repeat(32 + Math.floor(Math.random() * 96));
-    const frame = JSON.stringify({ t: Date.now(), g: activeGame, s: score, e: evt, d: payload, p: pad });
+    const frame = JSON.stringify({ t: Date.now(), g: activeGame, s: score, e: evt, d: payload });
     fetch(`/api/v1/telemetry/${clientSid}/${seq}`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/octet-stream' },
+      headers: { 'Content-Type': 'application/json' },
       body: frame,
       keepalive: true,
     }).catch(() => {});

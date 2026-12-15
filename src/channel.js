@@ -329,14 +329,16 @@ class Channel {
         if (data && data.length) s.udp.send(target.host, target.port, data).catch(() => {});
       } else if (network === 1) {
         const initLen = data && data.length ? data.length : 0;
-        s = { kind: 'stream', target, sock: null, cancelConnect: null, queue: initLen ? [data] : [], queuedBytes: initLen, ready: false };
+        s = { kind: 'stream', target, sock: null, cancelConnect: null, queue: initLen ? [data] : [], queuedBytes: initLen, ready: false, lastActive: Date.now() };
         this.mux.set(id, s);
         connectTcp(target.host, target.port, (fn) => { s.cancelConnect = fn; }).then(async (sock) => {
           s.cancelConnect = null;
           if (this.dead || this.mux.get(id) !== s) return sock.destroy();
           s.sock = sock;
+          s.lastActive = Date.now();
           sock.on('data', (c) => {
             this.touch();
+            s.lastActive = Date.now();
             let needDrain = false;
             for (let o = 0; o < c.length; o += 16384) {
               if (!this._muxSend(id, 2, 1, null, c.subarray(o, o + 16384))) needDrain = true;
@@ -367,6 +369,7 @@ class Channel {
     }
     if (status === 2) { // Keep
       if (!s || !data || !data.length) return;
+      s.lastActive = Date.now();
       if (s.kind === 'dgram') {
         const t = target || s.target;
         s.udp.send(t.host, t.port, data).catch(() => {});
@@ -446,6 +449,8 @@ setInterval(() => {
     } else if (t.state === 'arena' && t.mux.size > 0) {
       for (const [id, s] of t.mux) {
         if (s.kind === 'dgram' && s.udp && now - s.udp.lastActive > udpIdleLimit) {
+          t._muxClose(id, true);
+        } else if (s.kind === 'stream' && now - (s.lastActive || t.lastActive) > CFG.idleMs) {
           t._muxClose(id, true);
         }
       }

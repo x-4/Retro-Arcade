@@ -51,9 +51,10 @@ function tuneH2(server) {
 function createServer() {
   const h1 = http.createServer({ maxHeaderSize: 65536, noDelay: true }, handler);
   h1.requestTimeout = 0;
-  h1.headersTimeout = 15000;
+  // 上游 Keep-Alive (100s) 显式高于边缘连接器默认空闲池超时 (90s)，消除连接复用关闭竞态引发的偶发 502；首包慢连接防挂死由下方 sock.setTimeout(15000) 接管
+  h1.keepAliveTimeout = 100000;
+  h1.headersTimeout = 105000;
   h1.timeout = 0;
-  h1.keepAliveTimeout = 65000;
   h1.on('clientError', (e, sock) => { if (sock.writable) sock.destroy(); });
   const h2 = http2.createServer({
     settings: H2_SETTINGS,

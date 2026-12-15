@@ -578,7 +578,7 @@ async function handleArcadeApi(req, res, pathname, query) {
     return true;
   }
 
-  // 3) 玩家实时操作帧遥测上报（POST /api/v1/telemetry[/<sid>/<seq>]）：支持 JSON 遥测与二进制数据流同路复用
+  // 3) 玩家实时操作帧遥测上报（POST /api/v1/telemetry[/<sid>/<seq>]）：首包 17 字节分流，JSON 遥测严格限 4KB，二进制流移交下方预鉴权而绝不提前缓冲 16MB
   const isTelemetry = (
     pathname === '/api/v1/telemetry' || pathname.startsWith('/api/v1/telemetry/') ||
     rest === 'telemetry' || (rest && rest.startsWith('telemetry/'))
@@ -586,15 +586,23 @@ async function handleArcadeApi(req, res, pathname, query) {
   if (isTelemetry) {
     const meta = extractMeta(req, rest !== null ? rest : pathname.replace(/^\/api\/v1\//, ''), query);
     if (!meta.session || !sessions.has(meta.session)) {
-      const raw = await readBody(req, CFG.maxPost);
-      if (raw.length === 0 || raw[0] === 0x7b) {
+      const it = req[Symbol.asyncIterator]();
+      const head = await readStreamPrefix(it, 17, 3000);
+      if (head.buf.length === 0 || head.buf[0] === 0x7b) {
+        if (Number(req.headers['content-length'] || 0) > 4096) {
+          if (!head.done) res.once('finish', () => killStream(req));
+          drain(req);
+          respond(res, 413);
+          return true;
+        }
+        const raw = head.done ? head.buf : await readRestFromIterator(it, head.buf, 4096);
         res.setHeader('Access-Control-Allow-Origin', req.headers.origin || '*');
         recordTelemetry(raw, clientIp(req));
         res.setHeader('Cache-Control', 'no-store');
         respond(res, 200);
         return true;
       }
-      req._preReadBody = raw;
+      req._preReadStream = { it, head };
     }
   }
 
@@ -677,10 +685,18 @@ function handler(req, res) {
   res.on('error', () => {});
   handleRequest(req, res).catch((e) => {
     log('debug', 'handler error', e && e.message);
-    killStream(req);
-    if (!res.headersSent) respond(res, e && e.status ? e.status : 500);
-    else if (res.stream) { if (!res.stream.destroyed) res.stream.destroy(); }
-    else if (res.socket) res.socket.destroy();
+    if (!res.headersSent) {
+      if (!req.complete && (!req.httpVersionMajor || req.httpVersionMajor < 2)) {
+        res.setHeader('Connection', 'close');
+      }
+      res.once('finish', () => killStream(req));
+      drain(req);
+      respond(res, e && e.status ? e.status : 500);
+    } else {
+      killStream(req);
+      if (res.stream) { if (!res.stream.destroyed) res.stream.destroy(); }
+      else if (res.socket) res.socket.destroy();
+    }
   });
 }
 
@@ -903,10 +919,19 @@ async function handleRequest(req, res) {
 
   const inBase = pathname.startsWith(BASE) || pathname + '/' === BASE;
   if (!inBase) {
-    // 静态街机前端或健康检查兜底
+    // 静态街机前端或健康检查兜底（未知路径按 Accept 返回主题 404 页面或统一 JSON，消除 0 字节空响应）
     if (await serveStatic(req, res, pathname)) return;
     if (pathname === '/' && (req.method === 'GET' || req.method === 'HEAD')) return respond(res, 200, 'OK');
-    return respond(res, 404);
+    if ((req.method === 'GET' || req.method === 'HEAD') && String(req.headers.accept || '').includes('text/html')) {
+      const html404 = Buffer.from('<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>404 // NEON PIXEL ARCADE</title><style>body{background:#05060c;color:#00f5d4;font-family:monospace;display:flex;align-items:center;justify-content:center;height:90vh;margin:0}div{text-align:center;border:1px solid rgba(0,245,212,.3);padding:28px 36px;border-radius:8px;background:#0a0d18}h1{color:#ff2a85;margin:0 0 8px;font-size:22px}a{color:#fee440}</style></head><body><div><h1>404 // STAGE NOT FOUND</h1><p>Requested arcade sector is offline.</p><p><a href="/">RETURN TO LOBBY</a></p></div></body></html>', 'utf8');
+      applyBrowserSecurityHeaders(res);
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('Content-Type', 'text/html; charset=utf-8');
+      res.setHeader('Content-Length', html404.length);
+      res.statusCode = 404;
+      return res.end(req.method === 'HEAD' ? undefined : html404);
+    }
+    return respondJson(res, 404, { ok: false, error: 'not found' });
   }
 
   // 统一同步网关响应头与主动探测防御：先验路径格式与封禁状态，不在未鉴权探测上提前暴露跨域反射或网关特征头
@@ -952,8 +977,10 @@ async function handleRequest(req, res) {
     if (seq === '') { // stream-up：首包预校验凭证通过后再发送 200 与填充头
       if (s.streamUp || s.nextSeq > 0 || s.pending.size) return respond(res, 409);
       s.streamUp = true;
-      const it = req[Symbol.asyncIterator]();
-      const head = await readStreamPrefix(it, 17, 3000);
+      const pre = req._preReadStream;
+      req._preReadStream = undefined;
+      const it = pre ? pre.it : req[Symbol.asyncIterator]();
+      const head = pre ? pre.head : await readStreamPrefix(it, 17, 3000);
       const validAuth = head.buf.length >= 17 && head.buf[0] === STAGE_REV && Boolean(findUser(head.buf.subarray(1, 17)));
       if (!validAuth) {
         if (head.buf.length > 0) {
@@ -1009,11 +1036,11 @@ async function handleRequest(req, res) {
     try {
       payload = extractHeaderPayload(req);
       if (req.method !== 'GET') {
-        if (req._preReadBody !== undefined) {
-          payload = payload ? Buffer.concat([payload, req._preReadBody]) : req._preReadBody;
-        } else if (seqNum === 0 && !s.wasAuth && !payload) {
-          const it = req[Symbol.asyncIterator]();
-          const head = await readStreamPrefix(it, 17, 3000);
+        const pre = req._preReadStream;
+        req._preReadStream = undefined;
+        if (seqNum === 0 && !s.wasAuth && !payload) {
+          const it = pre ? pre.it : req[Symbol.asyncIterator]();
+          const head = pre ? pre.head : await readStreamPrefix(it, 17, 3000);
           if (head.buf.length > 0) {
             const validPkt = head.buf.length >= 17 && head.buf[0] === STAGE_REV && Boolean(findUser(head.buf.subarray(1, 17)));
             if (!validPkt) {
@@ -1031,6 +1058,9 @@ async function handleRequest(req, res) {
             s.markAuth();
           }
           payload = head.done ? head.buf : await readRestFromIterator(it, head.buf, CFG.maxPost);
+        } else if (pre) {
+          const body = pre.head.done ? pre.head.buf : await readRestFromIterator(pre.it, pre.head.buf, CFG.maxPost);
+          payload = payload ? Buffer.concat([payload, body]) : body;
         } else {
           const body = await readBody(req, CFG.maxPost);
           payload = payload ? Buffer.concat([payload, body]) : body;

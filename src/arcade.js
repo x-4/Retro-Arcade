@@ -524,4 +524,11 @@ function startRadioStream(res) {
   ensureRadioLoop();
 }
 
+// 定期擦除过期的街机提交/遥测限流 IP 记录，确保长周期运行零历史访客 IP 驻留内存
+setInterval(() => {
+  const now = Date.now();
+  for (const [ip, r] of submitRates) if (now - r.t > 10000) submitRates.delete(ip);
+  for (const [ip, r] of telemetryRates) if (now - r.t > 10000) telemetryRates.delete(ip);
+}, 30000).unref();
+
 module.exports = { getPulse, getPulseBuffer, recordScore, recordTelemetry, loadBoard, flushBoardSync, listReplays, getReplay, recordReplay, startRadioStream, radioClients, RADIO_FILENAME };
