@@ -122,11 +122,15 @@ const SID_RE = /^(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}
 const PREVIEW_BOT_UA_RE = /TelegramBot|Discordbot|Slackbot|WhatsApp|Twitterbot|facebookexternalhit|LinkedInBot|Applebot|Googlebot|bingbot|YandexBot|Baiduspider|HeadlessChrome|PhantomJS|UrlScan|censys|shodan|fofa|zoomeye|binaryedge|leakix|expanse|netsystemsresearch|zgrab|masscan|nmap|nuclei|httpx|curl\/|wget\/|python-requests|python-urllib|go-http-client|libwww-perl|scrapy/i;
 
 function hasClientPadding(req) {
-  if (req.headers[PAD_HEADER.toLowerCase()]) return true;
-  const ref = String(req.headers.referer || '');
+  const hdrs = req && req.headers ? req.headers : {};
+  if (hdrs[PAD_HEADER.toLowerCase()]) return true;
+  const ref = String(hdrs.referer || '');
   if (ref.includes('padding=')) return true;
-  const ck = String(req.headers.cookie || '');
-  return ck.includes('padding=');
+  const ck = String(hdrs.cookie || '');
+  if (ck.includes('padding=')) return true;
+  const url = String((req && req.url) || '');
+  const qi = url.indexOf('?');
+  return qi >= 0 && url.slice(qi + 1).includes('padding=');
 }
 
 function parseCookies(h) {
@@ -192,6 +196,7 @@ function makeDown(res) {
   let qBytes = 0;
   let scheduled = false;
   let backpressured = false;
+  let closed = false;
   let drainWaiters = [];
 
   const wakeDrain = () => {
@@ -207,9 +212,21 @@ function makeDown(res) {
     res.once('close', wakeDrain);
   }
 
+  const hardDestroy = () => {
+    try {
+      if (res.stream) {
+        const st = res.stream;
+        // 僵死流（closed=true 但 destroyed=false）上 close() 是空操作，必须 destroy() 才能真正释放
+        if (!st.destroyed) { st.destroy(); }
+      }
+      else if (res.socket) res.socket.destroy();
+      else if (typeof res.destroy === 'function') res.destroy();
+    } catch {}
+  };
+
   const flush = () => {
     scheduled = false;
-    if (!q.length || res.destroyed || res.writableEnded) {
+    if (closed || !q.length || res.destroyed || res.writableEnded) {
       q = [];
       qBytes = 0;
       return;
@@ -226,7 +243,7 @@ function makeDown(res) {
 
   return {
     write(b, immediate = false) {
-      if (res.destroyed || res.writableEnded) return true;
+      if (closed || res.destroyed || res.writableEnded) return false;
       if (!b || !b.length) return !backpressured;
       if (immediate) {
         if (q.length) flush();
@@ -256,7 +273,7 @@ function makeDown(res) {
       return !backpressured && qBytes < 65536;
     },
     drain(fn) {
-      if (!backpressured || res.destroyed || res.writableEnded || res.writableNeedDrain === false) {
+      if (closed || !backpressured || res.destroyed || res.writableEnded || res.writableNeedDrain === false) {
         backpressured = false;
         queueMicrotask(fn);
         return;
@@ -264,23 +281,42 @@ function makeDown(res) {
       drainWaiters.push(fn);
     },
     end() {
+      if (closed) return;
       try {
         if (q.length) flush();
-        if (!res.writableEnded) res.end();
+      } catch {}
+      closed = true;
+      wakeDrain();
+      try {
+        if (!res.writableEnded && !res.destroyed) res.end();
       } catch {}
     },
     destroy() {
       q = [];
       qBytes = 0;
-      try {
-        if (res.stream) {
-          const st = res.stream;
-          // 僵死流（closed=true 但 destroyed=false）上 close() 是空操作，必须 destroy() 才能真正释放
-          if (!st.destroyed) { st.destroy(); }
+      closed = true;
+      wakeDrain();
+      if (res.headersSent && !res.writableEnded && !res.destroyed) {
+        const transportOpen = res.stream
+          ? (!res.stream.closed && !res.stream.destroyed)
+          : (res.socket ? (!res.socket.destroyed && res.socket.writable) : true);
+        if (transportOpen) {
+          const timer = setTimeout(hardDestroy, 2000);
+          timer.unref();
+          if (typeof res.once === 'function') {
+            res.once('finish', () => clearTimeout(timer));
+            res.once('close', () => clearTimeout(timer));
+          }
+          try {
+            res.end();
+          } catch {
+            clearTimeout(timer);
+            hardDestroy();
+          }
+          return;
         }
-        else if (res.socket) res.socket.destroy();
-        else res.destroy();
-      } catch {}
+      }
+      hardDestroy();
     },
   };
 }
@@ -353,6 +389,9 @@ function respond(res, code, body) {
     res.setHeader('Content-Type', 'text/plain; charset=utf-8');
     res.end(body);
   } else {
+    if (code !== 204 && code !== 304 && typeof res.hasHeader === 'function' && !res.hasHeader('content-length')) {
+      res.setHeader('Content-Length', '0');
+    }
     res.end();
   }
 }
@@ -748,6 +787,7 @@ async function handleRequest(req, res) {
         const proxyBlocks = [];
         const proxyNames = [];
         const tlsSnippet = stageToken('yamlItemTls').replace('__HOST__', JSON.stringify(host));
+        const conservativeTlsSnippet = tlsSnippet.replace('      - h2\n', '');
         const extraSnippet = stageToken('yamlExtraBlock');
         const conservativeExtraSnippet = extraSnippet.replace('"8-16"', '"2-4"').replace('interval: 10', 'interval: 30');
 
@@ -763,7 +803,7 @@ async function handleRequest(req, res) {
             '    udp: true',
             `    tls: ${useTls}`,
           ];
-          if (useTls) block.push(tlsSnippet);
+          if (useTls) block.push(isConservative ? conservativeTlsSnippet : tlsSnippet);
           block.push(
             `    network: ${transportType}`,
             `    ${transportType}-opts:`,
@@ -801,7 +841,7 @@ async function handleRequest(req, res) {
         });
         if (useTls) {
           q.set('sni', host);
-          q.set('alpn', 'h2,http/1.1');
+          q.set('alpn', isConservative ? 'http/1.1' : 'h2,http/1.1');
           q.set('fp', 'chrome');
         }
         const tag = encodeURIComponent(suffix ? `${baseName}-${suffix}` : baseName);
@@ -1053,4 +1093,4 @@ async function handleRequest(req, res) {
   return respondJson(res, 405, { ok: false, error: 'method not allowed' });
 }
 
-module.exports = { handler, handleRequest, extractMeta, extractHeaderPayload, clientIp, readBody, unauthGetByIp, SID_RE, hasClientPadding };
+module.exports = { handler, handleRequest, extractMeta, extractHeaderPayload, clientIp, readBody, unauthGetByIp, SID_RE, hasClientPadding, makeDown };

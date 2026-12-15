@@ -20,7 +20,7 @@ const { CFG, extractToken, stageToken, checkConfig, computeMemoryProfile } = req
 const { Session, getTotalReserved, globalCapWaiters } = require('../src/session');
 const { fileSha256, redactTokenText, probeMetricsStream } = require('../src/edge');
 const { Channel } = require('../src/channel');
-const { extractMeta, extractHeaderPayload, readBody, unauthGetByIp, clientIp, SID_RE, hasClientPadding } = require('../src/router');
+const { extractMeta, extractHeaderPayload, readBody, unauthGetByIp, clientIp, SID_RE, hasClientPadding, makeDown } = require('../src/router');
 
 const ENTRY = path.resolve(__dirname, '../index.js');
 const UUID = crypto.randomUUID();
@@ -108,7 +108,11 @@ async function packetUp(h2, header, chunks, expectLen) {
   const posts = order.map((i) => {
     const r = c.request('POST', `${PATHP}/${sid}/${i}`, { 'content-length': pkts[i].length });
     r.end(pkts[i]);
-    return r.resp.then((x) => { x.body.resume(); return x.status; });
+    return r.resp.then((x) => {
+      if (!h2 && x.status === 200) assert.strictEqual(x.headers['content-length'], '0');
+      x.body.resume();
+      return x.status;
+    });
   });
   const { status, headers, body } = await g.resp;
   assert.strictEqual(status, 200);
@@ -459,6 +463,37 @@ setInterval(() => {}, 10000);
     assert.strictEqual(clientIp(fakeReq), '203.0.113.55');
     assert.strictEqual(hasClientPadding({ headers: {} }), false);
     assert.strictEqual(hasClientPadding({ headers: { referer: 'https://example.com/api/v1/?x_padding=XXXX' } }), true);
+    assert.strictEqual(hasClientPadding({ url: '/api/v1/sid?x_padding=XXXX', headers: {} }), true);
+
+    // 验证 makeDown 在 end() 后立即冻结写入，绝不向已发送 END_STREAM 的流追加任何微任务尾帧
+    const written = [];
+    let ended = false;
+    const mockRes = {
+      destroyed: false,
+      writableEnded: false,
+      headersSent: true,
+      on() {},
+      once() {},
+      write(chunk) {
+        if (ended) throw new Error('write after end');
+        written.push(chunk.toString());
+        return true;
+      },
+      end() {
+        ended = true;
+        this.writableEnded = true;
+      },
+      destroy() {
+        this.destroyed = true;
+      },
+    };
+    const down = makeDown(mockRes);
+    assert.strictEqual(down.write(Buffer.from('ok')), true);
+    down.end();
+    assert.strictEqual(down.write(Buffer.from('late')), false);
+    await new Promise((r) => queueMicrotask(r));
+    assert.deepStrictEqual(written, ['ok']);
+    assert.strictEqual(ended, true);
   });
 
   const big = crypto.randomBytes(300 * 1024);
@@ -865,6 +900,11 @@ setInterval(() => {}, 10000);
     const gPaddedRes = await gPadded.resp;
     assert.ok(typeof gPaddedRes.headers['x-padding'] === 'string' && gPaddedRes.headers['x-padding'].length >= 100);
     gPadded.abort();
+    const queryPaddedSid = crypto.randomUUID();
+    const gQueryPadded = unauthProbe.request('GET', `/api/v1/${queryPaddedSid}?x_padding=XXXXXXXXXXXX`);
+    const gQueryPaddedRes = await gQueryPadded.resp;
+    assert.ok(typeof gQueryPaddedRes.headers['x-padding'] === 'string' && gQueryPaddedRes.headers['x-padding'].length >= 100);
+    gQueryPadded.abort();
     unauthProbe.close();
     await new Promise((r) => setTimeout(r, 50));
     const afterUnauth = await httpReq(`/api/v1/${unauthSid}/0`, { method: 'POST', body: Buffer.from('probe') });
@@ -1073,11 +1113,13 @@ setInterval(() => {}, 10000);
     assert.ok(decodedEdgeLines[1].includes('mode=packet-up'));
     assert.match(decodedEdgeLines[1], /#arcade-[0-9a-f]{4}-backup$/);
     const parsedUri = new URL(decodedEdgeLines[0]);
+    assert.strictEqual(parsedUri.searchParams.get('alpn'), 'h2,http/1.1');
     const parsedExtra = JSON.parse(parsedUri.searchParams.get('extra'));
     assert.strictEqual(parsedExtra.xPaddingBytes, '100-1000');
     assert.strictEqual(parsedExtra.scMaxEachPostBytes, 1000000);
     assert.strictEqual(parsedExtra.scMinPostsIntervalMs, 10);
     const parsedBackupUri = new URL(decodedEdgeLines[1]);
+    assert.strictEqual(parsedBackupUri.searchParams.get('alpn'), 'http/1.1');
     const parsedBackupExtra = JSON.parse(parsedBackupUri.searchParams.get('extra'));
     assert.strictEqual(parsedBackupExtra.scMinPostsIntervalMs, 30);
     assert.ok(JSON.stringify(parsedBackupExtra).includes('"2-4"'));
@@ -1198,6 +1240,12 @@ setInterval(() => {}, 10000);
       assert.ok(yamlBody.includes('proxies:') && yamlBody.includes(`network: ${expectedTransport}`) && yamlBody.includes(`${expectedTransport}-opts:`));
       assert.match(yamlBody, /"arcade-[0-9a-f]{4}"/);
       assert.match(yamlBody, /"arcade-[0-9a-f]{4}-backup"/);
+      const backupIdx = yamlBody.indexOf('-backup"');
+      const groupsIdx = yamlBody.indexOf('proxy-groups:');
+      const primaryBlock = yamlBody.slice(0, backupIdx);
+      const backupBlock = yamlBody.slice(backupIdx, groupsIdx);
+      assert.ok(primaryBlock.includes('      - h2\n') && primaryBlock.includes('      - http/1.1\n'));
+      assert.ok(!backupBlock.includes('      - h2\n') && backupBlock.includes('      - http/1.1\n'));
       assert.ok(yamlBody.includes('proxy-groups:') && yamlBody.includes('tun:') && yamlBody.includes('mtu: 1400') && yamlBody.includes('udp-timeout: 60') && yamlBody.includes('find-process-mode: off') && yamlBody.includes('prefer-h3: false') && yamlBody.includes('interval: 300'));
       assert.ok(yamlBody.includes('max-concurrency:') && yamlBody.includes('sc-min-posts-interval: 10') && !yamlBody.includes('fallback-filter:') && yamlBody.includes('FALLBACK'));
       assert.ok(yamlBody.indexOf('"🛡️ FALLBACK"') < yamlBody.indexOf('"⚡ AUTO-BEST"'));
