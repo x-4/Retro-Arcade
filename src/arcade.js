@@ -5,7 +5,7 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const { ROOT, CFG, INSTANCE_TAG, stateDir } = require('./config');
-const { stats } = require('./stats');
+const { stats, registerInterval, registerCleanup } = require('./stats');
 
 const MAX_ENTRIES = 15;
 const RADIO_FILENAME = `radio-${INSTANCE_TAG.slice(0, 6)}.wav`;
@@ -337,7 +337,7 @@ function bumpArcadeActivity(bytes, hint = 1) {
   arcadeStageSector = (arcadeStageSector % 99) + 1;
 }
 
-setInterval(() => {
+registerInterval(() => {
   const now = Date.now();
   const dt = Math.max(0.2, (now - lastSampleAt) / 1000);
   const inst = Math.max(0, (arcadeEventBytes - lastArcadeBytes) / dt);
@@ -345,7 +345,7 @@ setInterval(() => {
   lastArcadeBytes = arcadeEventBytes;
   lastSampleAt = now;
   cachedPulseBuf = null;
-}, 1000).unref();
+}, 1000);
 
 function computePublicLanes(seed) {
   const s = (seed ^ Math.floor(Date.now() / 3000)) >>> 0;
@@ -525,10 +525,14 @@ function startRadioStream(res) {
 }
 
 // 定期擦除过期的街机提交/遥测限流 IP 记录，确保长周期运行零历史访客 IP 驻留内存
-setInterval(() => {
+registerInterval(() => {
   const now = Date.now();
   for (const [ip, r] of submitRates) if (now - r.t > 10000) submitRates.delete(ip);
   for (const [ip, r] of telemetryRates) if (now - r.t > 10000) telemetryRates.delete(ip);
-}, 30000).unref();
+}, 30000);
+registerCleanup(() => {
+  if (radioTimer) { clearInterval(radioTimer); radioTimer = null; }
+  if (saveTimer) { clearTimeout(saveTimer); saveTimer = null; }
+});
 
 module.exports = { getPulse, getPulseBuffer, recordScore, recordTelemetry, loadBoard, flushBoardSync, listReplays, getReplay, recordReplay, startRadioStream, radioClients, RADIO_FILENAME };

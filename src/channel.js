@@ -4,7 +4,7 @@
 const crypto = require('crypto');
 const { CFG, USERS } = require('./config');
 const { log } = require('./log');
-const { stats } = require('./stats');
+const { stats, registerInterval } = require('./stats');
 const { noteAuthFail } = require('./security');
 const { ChunkList, DatagramRelay, unpackEndpointMeta, packEndpointMeta, waitDrain, connectTcp } = require('./netutil');
 
@@ -214,6 +214,19 @@ class Channel {
       this.destroy(false);
     } else if (this.state === 'stream' && this.remote && !this.remote.destroyed) {
       this.remote.end();
+      // 半关闭 (FIN_WAIT) 出站保护：上行结束后若远端连续 30s 静默无下行回传也不发 FIN，主动回收避免占满 300s idleMs
+      if (!this.uplinkGraceTimer) {
+        const armHalfCloseCheck = () => {
+          this.uplinkGraceTimer = setTimeout(() => {
+            this.uplinkGraceTimer = null;
+            if (this.dead) return;
+            if (Date.now() - this.lastActive >= 29000) this.destroy(true);
+            else armHalfCloseCheck();
+          }, 30000);
+          this.uplinkGraceTimer.unref();
+        };
+        armHalfCloseCheck();
+      }
     } else if (this.state === 'dgram' || this.state === 'arena') {
       if (!this.uplinkGraceTimer) {
         this.uplinkGraceTimer = setTimeout(() => this.destroy(true), 5000);
@@ -388,8 +401,12 @@ class Channel {
     }
     if (status === 3) { // End
       if (!s) return;
-      if (s.kind === 'stream' && s.sock && !s.sock.destroyed) { s.sock.end(); s.sock.destroySoon?.(); }
-      else if (s.kind === 'stream' && !s.ready) s.ended = true;
+      if (s.kind === 'stream') {
+        s.halfClosed = true;
+        s.lastActive = Date.now();
+        if (s.sock && !s.sock.destroyed) { s.sock.end(); s.sock.destroySoon?.(); }
+        else if (!s.ready) s.ended = true;
+      }
       if (s.kind === 'dgram') this._muxClose(id, false);
       return;
     }
@@ -434,8 +451,8 @@ class Channel {
   }
 }
 
-// 通道存活巡检、空闲超时与多路复用数据报子流自动回收（每 15 秒扫描一次）
-setInterval(() => {
+// 通道存活巡检、空闲超时与多路复用子流（含 30s 半关闭 TCP 子流）自动回收（每 15 秒扫描一次）
+registerInterval(() => {
   const now = Date.now();
   const udpIdleLimit = CFG.udpIdleMs || 60000;
   for (const t of registry) {
@@ -450,12 +467,15 @@ setInterval(() => {
       for (const [id, s] of t.mux) {
         if (s.kind === 'dgram' && s.udp && now - s.udp.lastActive > udpIdleLimit) {
           t._muxClose(id, true);
-        } else if (s.kind === 'stream' && now - (s.lastActive || t.lastActive) > CFG.idleMs) {
-          t._muxClose(id, true);
+        } else if (s.kind === 'stream') {
+          const streamLimit = s.halfClosed ? 30000 : CFG.idleMs;
+          if (now - (s.lastActive || t.lastActive) > streamLimit) {
+            t._muxClose(id, true);
+          }
         }
       }
     }
   }
-}, 15000).unref();
+}, 15000);
 
 module.exports = { Channel, registry, findUser, STAGE_REV };

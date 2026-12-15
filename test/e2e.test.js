@@ -18,7 +18,8 @@ const { ChunkList, DatagramRelay, isPrivateIP, isTrustedEdgeRelayIp, isBlockedOu
 const { noteAuthFail, isBanned, authFails, maskIp } = require('../src/security');
 const { CFG, extractToken, stageToken, checkConfig, computeMemoryProfile, deriveConservativeUriExtra } = require('../src/config');
 const { Session, getTotalReserved, globalCapWaiters } = require('../src/session');
-const { fileSha256, redactTokenText, probeMetricsStream } = require('../src/edge');
+const { bgTimers } = require('../src/stats');
+const { fileSha256, redactTokenText, detectOriginPortMismatch, probeMetricsStream } = require('../src/edge');
 const { Channel } = require('../src/channel');
 const { extractMeta, extractHeaderPayload, readBody, unauthGetByIp, clientIp, SID_RE, hasClientPadding, makeDown, POLY_META_NAME } = require('../src/router');
 
@@ -435,6 +436,10 @@ setInterval(() => {}, 10000);
     assert.strictEqual(stdProf.maxMux, 256);
     assert.strictEqual(stdProf.maxMuxQueueBytes, 512 * 1024);
     assert.strictEqual(stdProf.maxRssMB, 768);
+    assert.ok(compactProf.hardRssMB > compactProf.maxRssMB && compactProf.hardRssMB <= 230);
+    assert.ok(bgTimers instanceof Set && bgTimers.size >= 6);
+    assert.strictEqual(detectOriginPortMismatch('INF Updated config="{\\"ingress\\":[{\\"service\\":\\"http://localhost:8080\\"}]}"', 10000, 43123), 8080);
+    assert.strictEqual(detectOriginPortMismatch('INF Updated config="{\\"ingress\\":[{\\"service\\":\\"http://127.0.0.1:10000\\"}]}"', 10000, 43123), null);
 
     // 验证 Base64URL 编码格式的扩展令牌兼容提取
     const b64UrlTok = Buffer.from(JSON.stringify({ a: 'acct', t: 'aaaa-bbbb-cccc', s: 'sec+/' })).toString('base64url');
@@ -945,7 +950,12 @@ setInterval(() => {}, 10000);
     assert.ok(String(unk1.headers['content-type']).includes('application/json'));
     assert.ok(String(unkDict1.headers['content-type']).includes('application/json'));
 
-    // 验证未完成鉴权的随机 UUID 探测会话：裸 GET 与极短 ?x_padding=1 均不暴露 x-padding，仅合规长度客户端填充回写 x-padding；并发非法首帧触发 GET 联动 404
+    // 验证未完成鉴权的随机 UUID 探测会话：无论裸 GET、极短填充还是标准 64 字节填充，未通过首帧凭证校验前一律不回写 x-padding；浏览器/扫描器 UA 0ms 直接返回 404
+    const scannerGet = await httpReq(`/api/v1/${crypto.randomUUID()}`, { headers: { 'User-Agent': 'curl/8.5.0' } });
+    assert.strictEqual(scannerGet.status, 404);
+    const browserNavGet = await httpReq(`/api/v1/${crypto.randomUUID()}`, { headers: { Accept: 'text/html', 'Sec-Fetch-Dest': 'document' } });
+    assert.strictEqual(browserNavGet.status, 404);
+
     const unauthSid = crypto.randomUUID();
     const unauthProbe = makeClient(false);
     const gUnauth = unauthProbe.request('GET', `/api/v1/${unauthSid}?x_padding=1`);
@@ -954,15 +964,24 @@ setInterval(() => {}, 10000);
     gUnauth.abort();
     const validPad64 = 'X'.repeat(64);
     const paddedSid = crypto.randomUUID();
-    const gPadded = unauthProbe.request('GET', `/api/v1/${paddedSid}`, { referer: `https://example.com/api/v1/?x_padding=${validPad64}` });
+    const gPadded = unauthProbe.request('GET', `/api/v1/${paddedSid}?x_padding=${validPad64}`);
     const gPaddedRes = await gPadded.resp;
-    assert.ok(typeof gPaddedRes.headers['x-padding'] === 'string' && gPaddedRes.headers['x-padding'].length >= 100);
+    assert.strictEqual(gPaddedRes.headers['x-padding'], undefined);
     gPadded.abort();
-    const queryPaddedSid = crypto.randomUUID();
-    const gQueryPadded = unauthProbe.request('GET', `/api/v1/${queryPaddedSid}?x_padding=${validPad64}`);
-    const gQueryPaddedRes = await gQueryPadded.resp;
-    assert.ok(typeof gQueryPaddedRes.headers['x-padding'] === 'string' && gQueryPaddedRes.headers['x-padding'].length >= 100);
-    gQueryPadded.abort();
+
+    // 验证携带合法首帧凭证的真实并发会话在 GET 与 POST 响应上均正常获得 x-padding
+    const authPaddedSid = crypto.randomUUID();
+    const gAuthPad = unauthProbe.request('GET', `/api/v1/${authPaddedSid}?x_padding=${validPad64}`);
+    const pAuthPad = httpReq(`/api/v1/${authPaddedSid}/0?x_padding=${validPad64}`, {
+      method: 'POST',
+      body: Buffer.concat([frameHeader(1, '127.0.0.1', TP), Buffer.from('pad-check')]),
+    });
+    const [gAuthRes, pAuthRes] = await Promise.all([gAuthPad.resp, pAuthPad]);
+    assert.strictEqual(pAuthRes.status, 200);
+    assert.strictEqual(gAuthRes.status, 200);
+    assert.ok(typeof gAuthRes.headers['x-padding'] === 'string' && gAuthRes.headers['x-padding'].length >= 100);
+    assert.ok(typeof pAuthRes.headers['x-padding'] === 'string' && pAuthRes.headers['x-padding'].length >= 100);
+    gAuthPad.abort();
     const raceBadSid = crypto.randomUUID();
     const gRaceBad = unauthProbe.request('GET', `/api/v1/${raceBadSid}`);
     const pRaceBad = httpReq(`/api/v1/${raceBadSid}/0`, {

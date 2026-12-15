@@ -5,7 +5,7 @@ const http = require('http');
 const os = require('os');
 const { CFG, BASE, uuidSource, EDGE, checkConfig } = require('./config');
 const { log } = require('./log');
-const { stats, recordAlert } = require('./stats');
+const { stats, recordAlert, registerInterval, stopBackgroundLoops, setReclaimHook } = require('./stats');
 const { registry } = require('./channel');
 const { sessions, closedSessions } = require('./session');
 const { dnsCache } = require('./netutil');
@@ -21,6 +21,7 @@ function onFatalish(kind, e) {
   while (errTimes.length && now - errTimes[0] > 60000) errTimes.shift();
   if (errTimes.length > 20) {
     recordAlert('error', 'process-guard', '1 分钟内未捕获异常超过 20 次，保存数据并触发重启恢复');
+    stopBackgroundLoops();
     stopEdgeSync();
     flushBoardSync();
     process.exit(1);
@@ -29,16 +30,16 @@ function onFatalish(kind, e) {
 
 let shuttingDown = false;
 function shutdown(server, sig) {
-  if (shuttingDown) { log('info', '再次收到信号，立即退出'); flushBoardSync(); process.exit(0); }
+  if (shuttingDown) { log('info', '再次收到信号，立即退出'); stopBackgroundLoops(); stopEdgeSync(); flushBoardSync(); process.exit(0); }
   shuttingDown = true;
   stats.draining = true;
   log('info', `收到 ${sig}，优雅退出（最多等待 ${CFG.shutdownGraceMs / 1000} 秒让现有连接结束）`);
   flushBoardSync();
 
-  // 分阶段排空：先通知边缘同步工作进程摘流，短暂缓冲在途回环请求后再关闭本地监听套接字
-  const edgeStopP = Promise.resolve(stopEdge(3200));
+  // 分阶段排空：子进程 --grace-period 为 3s，主进程给足 4.5s 等待其优雅摘流（消除 3.2s < 4s 强杀倒挂），回环缓冲 800ms 后关闭监听
+  const edgeStopP = Promise.resolve(stopEdge(4500));
   const preCloseWait = EDGE.enabled
-    ? Promise.race([edgeStopP, new Promise((r) => setTimeout(r, 300).unref())])
+    ? Promise.race([edgeStopP, new Promise((r) => setTimeout(r, 800).unref())])
     : Promise.resolve();
 
   const drainP = preCloseWait.then(() => {
@@ -60,6 +61,7 @@ function shutdown(server, sig) {
   });
 
   Promise.allSettled([edgeStopP, drainP]).then(() => {
+    stopBackgroundLoops();
     flushBoardSync();
     setTimeout(() => process.exit(0), 100).unref();
   });
@@ -94,32 +96,40 @@ function listenWithFallback(server, onReady) {
   tryBind(CFG.listen || '::');
 }
 
+function reclaimIdleMemory(rssMB, limitMB) {
+  recordAlert('warn', 'memory-guard', `内存占用偏高 (${rssMB}MB/${limitMB}MB)，执行主动空闲回收`);
+  const now = Date.now();
+  for (const s of sessions.values()) {
+    if (!s.isAuth()) s.close();
+  }
+  for (const ch of registry) {
+    if (now - ch.lastActive > 30000) ch.destroy(false);
+  }
+  for (const [id, exp] of closedSessions) {
+    if (exp <= now) closedSessions.delete(id);
+  }
+  for (const [h, e] of dnsCache) {
+    if ((e.staleExp || e.exp) <= now) dnsCache.delete(h);
+  }
+  while (dnsCache.size > 256) dnsCache.delete(dnsCache.keys().next().value);
+  if (typeof global.gc === 'function') {
+    try { global.gc(); } catch {}
+  }
+}
+
 // 本地回环存活探测与内存水位保护看门狗
 function startSelfWatchdog(server) {
   const interval = CFG.selfCheckIntervalMs || 20000;
   const maxRssMB = CFG.maxRssMB || Math.min(768, Math.max(256, Math.floor((os.totalmem() / 1048576) * 0.75)));
+  setReclaimHook(reclaimIdleMemory);
 
-  setInterval(() => {
+  registerInterval(() => {
     if (shuttingDown || stats.draining) return;
 
     // 1) 内存高水位保护：基于真实 cgroup/物理内存自适应阈值主动清理最老的未鉴权会话与长空闲通道
     const rssMB = Math.round(process.memoryUsage.rss() / 1048576);
     if (rssMB > maxRssMB) {
-      recordAlert('warn', 'memory-guard', `内存占用偏高 (${rssMB}MB/${maxRssMB}MB)，执行主动空闲回收`);
-      const now = Date.now();
-      for (const s of sessions.values()) {
-        if (!s.isAuth()) s.close();
-      }
-      for (const ch of registry) {
-        if (now - ch.lastActive > 60000) ch.destroy(false);
-      }
-      for (const [id, exp] of closedSessions) {
-        if (exp <= now) closedSessions.delete(id);
-      }
-      for (const [h, e] of dnsCache) {
-        if ((e.staleExp || e.exp) <= now) dnsCache.delete(h);
-      }
-      while (dnsCache.size > 256) dnsCache.delete(dnsCache.keys().next().value);
+      reclaimIdleMemory(rssMB, maxRssMB);
     }
 
     // 2) 监听套接字状态自检：若意外失联则自动重新绑定监听
@@ -148,7 +158,7 @@ function startSelfWatchdog(server) {
     });
     req.on('timeout', () => { req.destroy(); onSelfCheckFail('loopback probe timeout'); });
     req.on('error', (e) => onSelfCheckFail(e.message));
-  }, interval).unref();
+  }, interval);
 
   function onSelfCheckFail(reason) {
     if (shuttingDown || stats.draining) return;
@@ -158,6 +168,7 @@ function startSelfWatchdog(server) {
     recordAlert('warn', 'selfcheck', `本地回环存活探测失败 (#${stats.selfCheckFails}): ${reason}`);
     if (stats.selfCheckFails >= 3) {
       recordAlert('error', 'selfcheck', '连续 3 次本地存活探测失败，保存排行榜并退出以触发守护重启');
+      stopBackgroundLoops();
       stopEdgeSync();
       flushBoardSync();
       process.exit(1);
@@ -203,6 +214,9 @@ function main() {
     }
     console.log('健康探针: GET /healthz  就绪探针: GET /readyz');
     console.log('════════════════════════════════════════════════════════════');
+    if (Number(process.env.WEB_CONCURRENCY || process.env.PM2_INSTANCES || 1) > 1) {
+      recordAlert('warn', 'runtime', '检测到多进程并发实例环境变量 > 1；有状态帧序列会话要求单实例运行 (Replicas = 1)');
+    }
     startSelfWatchdog(server);
     if (EDGE.enabled) startEdge();
   });

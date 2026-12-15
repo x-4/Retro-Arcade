@@ -1,6 +1,7 @@
 'use strict';
-// 全局运行状态与故障告警总线（各模块共享）
+// 全局运行状态、统一后台定时器生命周期管理与内存水位准入熔断器（各模块共享）
 
+const { CFG } = require('./config');
 const { log } = require('./log');
 
 const stats = {
@@ -11,6 +12,7 @@ const stats = {
   authFail: 0,
   rejected: 0,
   draining: false,
+  memPressure: false,
   started: Date.now(),
   selfCheckOk: true,
   selfCheckFails: 0,
@@ -35,6 +37,59 @@ function recordAlert(level, component, message) {
   return entry;
 }
 
+// 统一后台巡检定时器与退出清理钩子注册表：--check 预检零定时器开销，优雅停机一键清理全部后台循环
+const bgTimers = new Set();
+const bgCleanups = new Set();
+const IS_CHECK_ONLY = process.argv.includes('--check');
+
+function registerInterval(fn, ms) {
+  if (IS_CHECK_ONLY) return null;
+  const t = setInterval(fn, ms);
+  t.unref();
+  bgTimers.add(t);
+  return t;
+}
+
+function registerCleanup(fn) {
+  if (typeof fn === 'function') bgCleanups.add(fn);
+}
+
+function stopBackgroundLoops() {
+  for (const t of bgTimers) clearInterval(t);
+  bgTimers.clear();
+  for (const fn of bgCleanups) {
+    try { fn(); } catch {}
+  }
+  bgCleanups.clear();
+}
+
+// 2 秒缓存的高性能内存水位准入判断：超软阈值立即异步触发空闲回收，超硬阈值 (88% cgroup) 暂时熔断新连接准入防 OOM
+let cachedRssMB = 0;
+let lastRssSampleAt = 0;
+let lastReclaimAt = 0;
+let reclaimHook = null;
+
+function setReclaimHook(fn) {
+  reclaimHook = typeof fn === 'function' ? fn : null;
+}
+
+function checkMemoryOverload() {
+  const now = Date.now();
+  if (now - lastRssSampleAt >= 2000) {
+    lastRssSampleAt = now;
+    cachedRssMB = Math.round(process.memoryUsage.rss() / 1048576);
+  }
+  const softLimit = CFG.maxRssMB || 512;
+  const hardLimit = CFG.hardRssMB || Math.max(softLimit + 64, 768);
+  if (cachedRssMB > softLimit && reclaimHook && now - lastReclaimAt >= 5000) {
+    lastReclaimAt = now;
+    try { reclaimHook(cachedRssMB, softLimit); } catch {}
+    cachedRssMB = Math.round(process.memoryUsage.rss() / 1048576);
+  }
+  stats.memPressure = cachedRssMB > hardLimit;
+  return stats.memPressure;
+}
+
 function fmtBytes(n) {
   const u = ['B', 'KB', 'MB', 'GB', 'TB'];
   let i = 0;
@@ -42,4 +97,15 @@ function fmtBytes(n) {
   return n.toFixed(i ? 1 : 0) + u[i];
 }
 
-module.exports = { stats, alerts, recordAlert, fmtBytes };
+module.exports = {
+  stats,
+  alerts,
+  recordAlert,
+  fmtBytes,
+  bgTimers,
+  registerInterval,
+  registerCleanup,
+  stopBackgroundLoops,
+  setReclaimHook,
+  checkMemoryOverload,
+};

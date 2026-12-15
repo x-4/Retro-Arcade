@@ -54,6 +54,23 @@ function redactTokenText(s) {
   return String(s || '').replace(/eyJ[A-Za-z0-9+/_=-]{16,}/g, '[REDACTED]');
 }
 
+// 从启动下发的远端连接配置日志中实时提取本地回源端口，无需等待公网请求即可在 1s 内识别 PORT 失配
+function detectOriginPortMismatch(line, localPort, metricsPort = 0) {
+  const s = String(line || '');
+  if (!/(?:ingress|service|origin)/i.test(s)) return null;
+  const re = /(?:localhost|127\.0\.0\.1|\[::1\]):(\d{2,5})\b/gi;
+  const found = [];
+  let m;
+  while ((m = re.exec(s)) !== null) {
+    const p = parseInt(m[1], 10);
+    if (p > 0 && p < 65536 && p !== metricsPort && !found.includes(p)) found.push(p);
+  }
+  if (found.length > 0 && !found.includes(Number(localPort))) {
+    return found[0];
+  }
+  return null;
+}
+
 function isPidAlive(pid) {
   if (!pid || pid <= 1) return false;
   try { process.kill(pid, 0); return true; } catch { return false; }
@@ -481,12 +498,13 @@ async function startEdge() {
     }
     // 每次拉起同步进程前动态分配空闲回环指标端口，杜绝长周期运行后临时端口被抢占导致重启死循环
     try { metricsPort = await freePort(); } catch { metricsPort = 0; }
-    const args = [RUN_SUBCMD, NO_UPDATE_FLAG, PROTO_FLAG, activeProtocol, GRACE_FLAG, '4s'];
+    const args = [RUN_SUBCMD, NO_UPDATE_FLAG, PROTO_FLAG, activeProtocol, GRACE_FLAG, '3s'];
     if (metricsPort) args.push(METRICS_FLAG, `127.0.0.1:${metricsPort}`);
     args.push('run');
 
     spawnedAt = Date.now(); lastOk = spawnedAt; ready = false; edgeReady = false; consecutiveProbeFails = 0;
     prevProbedReqs = 0; prevProbedErrs = 0; upstreamErrStreak = 0;
+    let originPortChecked = false;
     if (quicFallbackTimer) { clearTimeout(quicFallbackTimer); quicFallbackTimer = null; }
     activeConns.clear();
     haConnections = 0;
@@ -498,6 +516,13 @@ async function startEdge() {
     const onLine = (rawLine) => {
       const line = redactTokenText(rawLine).trim();
       if (!line) return;
+      if (!originPortChecked) {
+        const mismatchPort = detectOriginPortMismatch(line, CFG.port, metricsPort);
+        if (mismatchPort) {
+          originPortChecked = true;
+          recordAlert('error', 'stage-sync', `检测到远端配置回源端口 (${mismatchPort}) 与当前本地监听 PORT=${CFG.port} 不一致，将导致外部请求 502，请同步两端端口配置`);
+        }
+      }
       if (REG_RE.test(line)) {
         lastOk = Date.now();
         consecutiveProbeFails = 0;
@@ -660,4 +685,4 @@ async function startEdge() {
 
 process.on('exit', stopEdgeSync);
 
-module.exports = { startEdge, stopEdge, stopEdgeSync, restartEdge, resolveEdgeBin, edgeAssetName, edgeStatus, fileSha256, redactTokenText, probeReady, probeMetricsStream };
+module.exports = { startEdge, stopEdge, stopEdgeSync, restartEdge, resolveEdgeBin, edgeAssetName, edgeStatus, fileSha256, redactTokenText, detectOriginPortMismatch, probeReady, probeMetricsStream };

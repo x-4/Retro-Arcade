@@ -4,7 +4,7 @@
 const { monitorEventLoopDelay } = require('perf_hooks');
 const { CFG } = require('./config');
 const { log } = require('./log');
-const { stats, alerts, fmtBytes } = require('./stats');
+const { stats, alerts, fmtBytes, registerInterval, registerCleanup } = require('./stats');
 const { authFails } = require('./security');
 const { registry } = require('./channel');
 const { sessions, getTotalReserved } = require('./session');
@@ -12,7 +12,10 @@ const { getDohHealth } = require('./netutil');
 const { edgeStatus } = require('./edge');
 
 const loopDelay = monitorEventLoopDelay({ resolution: 20 });
-loopDelay.enable();
+if (!process.argv.includes('--check')) {
+  loopDelay.enable();
+  registerCleanup(() => { try { loopDelay.disable(); } catch {} });
+}
 
 function currentLoopLagMs() {
   if (!loopDelay || loopDelay.count === 0) return 0;
@@ -287,10 +290,10 @@ function renderAdminHtml(uuidText, nonce = '') {
 }
 
 if (CFG.statsIntervalMs > 0) {
-  setInterval(() => {
+  registerInterval(() => {
     const x = snapshot();
     log('debug', `stats: active=${x.activeChannels} sessions=${x.sessions} total=${x.totalChannels} up=${fmtBytes(x.bytesUp)} down=${fmtBytes(x.bytesDown)} rss=${x.rssMB}MB`);
-  }, CFG.statsIntervalMs).unref();
+  }, CFG.statsIntervalMs);
 }
 
 module.exports = { snapshot, prometheusMetrics, renderAdminHtml };

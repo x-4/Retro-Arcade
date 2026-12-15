@@ -83,6 +83,7 @@ function computeMemoryProfile(availMB) {
     maxMuxQueueBytes: isCompact ? 128 * 1024 : 512 * 1024,
     h2MaxSessionMemory: isCompact ? 64 : 256,
     maxRssMB: Math.min(768, Math.max(128, Math.floor(availMB * (isCompact ? 0.70 : 0.75)))),
+    hardRssMB: isCompact ? Math.max(160, Math.floor(availMB * 0.88)) : Math.max(1024, Math.floor(availMB * 0.88)),
   };
 }
 
@@ -111,6 +112,7 @@ const CFG = {
   availMemMB: MEM_PROFILE.availMemMB,
   isCompactMem: MEM_PROFILE.isCompact,
   maxRssMB: MEM_PROFILE.maxRssMB,
+  hardRssMB: MEM_PROFILE.hardRssMB,
   maxMux: MEM_PROFILE.maxMux,
   maxMuxQueueBytes: MEM_PROFILE.maxMuxQueueBytes,
   handshakeMs: 10000,

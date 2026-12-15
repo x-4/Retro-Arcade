@@ -4,7 +4,7 @@
 const crypto = require('crypto');
 const { CFG } = require('./config');
 const { log } = require('./log');
-const { stats } = require('./stats');
+const { stats, registerInterval } = require('./stats');
 const { isPrivateIP } = require('./netutil');
 
 // 认证失败封禁：同一来源 IP 在窗口内失败次数过多就暂时拒绝（内网/回环地址不封，避免误伤本地网关）
@@ -41,11 +41,11 @@ function safeEq(a, b) {
 }
 
 // 定期清理过期的封禁/计数记录
-setInterval(() => {
+registerInterval(() => {
   const now = Date.now();
   for (const [ip, e] of authFails) {
     if (e.until ? e.until <= now : now - e.first > CFG.banWindowMs) authFails.delete(ip);
   }
-}, 15000).unref();
+}, 15000);
 
 module.exports = { authFails, noteAuthFail, isBanned, safeEq, maskIp };

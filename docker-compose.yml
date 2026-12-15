@@ -1,6 +1,9 @@
 services:
   neon-arcade:
-    build: .
+    build:
+      context: .
+      args:
+        PREINSTALL_SYNC: "${PREINSTALL_SYNC:-1}"
     image: neon-pixel-arcade:latest
     container_name: neon-arcade
     restart: unless-stopped

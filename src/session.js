@@ -1,6 +1,7 @@
 'use strict';
 
 const { CFG } = require('./config');
+const { registerInterval } = require('./stats');
 
 // ───────────────────────────── 舞台帧序列会话（分包重排 + 双层配额流控） ─────────────────────────────
 
@@ -228,10 +229,10 @@ function upsertSession(id) {
 }
 
 // 定期清理过期的会话墓碑与短期鉴权拒绝记录
-setInterval(() => {
+registerInterval(() => {
   const now = Date.now();
   for (const [id, exp] of closedSessions) if (exp <= now) closedSessions.delete(id);
   for (const [id, exp] of rejectedSessions) if (exp <= now) rejectedSessions.delete(id);
-}, 15000).unref();
+}, 15000);
 
 module.exports = { Session, sessions, closedSessions, rejectedSessions, tombstone, rejectSession, upsertSession, getTotalReserved, globalCapWaiters, MAX_SESSIONS };

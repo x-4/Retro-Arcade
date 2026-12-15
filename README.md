@@ -185,7 +185,7 @@ docker compose down
 ### 3. Docker 单命令运行
 
 ```bash
-# 构建镜像（若无需启用 TOKEN 跨区同步，可加 --build-arg PREINSTALL_SYNC=0 构建纯 Node 精简镜像）
+# 构建镜像（默认构建零外部二进制的纯 Node 精简镜像；若需在镜像内预置跨区同步组件可加 --build-arg PREINSTALL_SYNC=1）
 docker build -t neon-pixel-arcade:latest .
 
 # 启动容器（挂载持久化卷，支持通过 -e 传入配置）
@@ -207,7 +207,7 @@ docker run -d \
 本项目原生适配基于 Dockerfile 或 Node.js Buildpack 的各类云原生容器平台：
 
 1. **构建与启动命令**：
-   - Dockerfile 模式：直接识别仓库根目录 `Dockerfile`（若无需启用 `TOKEN`，可传构建参数 `PREINSTALL_SYNC=0` 生成零外部二进制的纯 JS 精简镜像）。
+   - Dockerfile 模式：直接识别仓库根目录 `Dockerfile`（默认 `PREINSTALL_SYNC=0` 生成零外部二进制的纯 JS 精简镜像；即使后续填写 `TOKEN`，运行时也会在持久化/临时目录按需自动拉取初始化）。
    - Node Buildpack 模式：构建命令留空（零依赖），启动命令填写 `npm start`（即 `node index.js`）。
 2. **环境变量建议**：
    - `PORT`：平台通常自动注入，服务会自动读取并绑定；若同时启用 `TOKEN`，请确保远端控制台中配置的本地回源端口与实际 `PORT` 一致。

@@ -7,6 +7,7 @@ const dns = require('dns');
 const https = require('https');
 const { CFG } = require('./config');
 const { log } = require('./log');
+const { registerInterval } = require('./stats');
 
 // ───────────────────────────── 零拷贝分块缓冲区 (ChunkList) ─────────────────────────────
 class ChunkList {
@@ -817,10 +818,10 @@ class DatagramRelay {
 }
 
 // 定期清理超出宽限期的 DNS 缓存
-setInterval(() => {
+registerInterval(() => {
   const now = Date.now();
   for (const [h, e] of dnsCache) if ((e.staleExp || e.exp) <= now) dnsCache.delete(h);
-}, 30000).unref();
+}, 30000);
 
 const unpackEndpointMeta = parseAddrPort;
 const packEndpointMeta = encodeAddrPort;
