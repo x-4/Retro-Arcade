@@ -1,4 +1,14 @@
 # syntax=docker/dockerfile:1
+FROM node:22-alpine3.21 AS builder
+
+RUN apk add --no-cache ca-certificates
+WORKDIR /build
+COPY package.json ./
+COPY src/ ./src/
+# 构建期默认尝试预置跨区同步组件；若构建环境禁网或无法访问下载源，25s 超时自动跳过而不阻断镜像构建
+RUN mkdir -p /out \
+ && (timeout 25 node -e "const fs=require('fs'),{CFG}=require('./src/config'),{resolveEdgeBin}=require('./src/edge');CFG.stateDir='/tmp/w';resolveEdgeBin().then(f=>{fs.copyFileSync(f,'/out/sync-worker');fs.chmodSync('/out/sync-worker',0o755);}).catch(e=>{console.warn('skip preinstall:',e.message);});" || true)
+
 FROM node:22-alpine3.21
 
 LABEL org.opencontainers.image.title="Neon Pixel Arcade" \
@@ -13,6 +23,7 @@ RUN apk add --no-cache tini ca-certificates libc6-compat \
  && chown -R node:node /app/.cache-sync
 
 WORKDIR /app
+COPY --from=builder /out/ /usr/local/bin/
 COPY package.json index.js ./
 COPY src/ ./src/
 COPY public/ ./public/
