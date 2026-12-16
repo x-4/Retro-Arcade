@@ -1,6 +1,6 @@
 'use strict';
 // NEON PIXEL Retro Arcade — PWA Offline Service Worker
-// 仅接管纯静态前端资源（HTML/CSS/JS/Manifest），绝不拦截任何实时流与 API 请求
+// 仅缓存静态页面与游戏资源，动态 API 请求走网络直连
 
 const CACHE_NAME = 'neon-pixel-v2.2';
 const STATIC_ASSETS = [

@@ -41,7 +41,7 @@
     playerNameEl.value = localStorage.getItem('arcade_player_name') || '';
   } catch {}
 
-  // ──────────────────── 后端实时能量场 & 全服排行榜同构同步 ────────────────────
+  // ──────────────────── 街机实时大厅脉冲 & 全服排行榜同步 ────────────────────
   const pulse = {
     phase: 'STANDBY',
     flux: 0,
@@ -121,7 +121,7 @@
     } catch {}
   }
 
-  // 实时 SSE 下行事件流 + 序列化帧包上行遥测（与底层二进制同步协议共享相同的网络流形态）
+  // 实时 SSE 大厅事件流 + 游戏操作遥测上报
   const clientSid = Array.from({ length: 16 }, () => Math.floor(Math.random() * 16).toString(16)).join('');
   let telemetrySeq = 0;
   let sseActive = false;
