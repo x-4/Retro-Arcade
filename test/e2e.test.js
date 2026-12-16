@@ -549,6 +549,51 @@ setInterval(() => {}, 10000);
     await new Promise((r) => queueMicrotask(r));
     assert.deepStrictEqual(written, ['ok']);
     assert.strictEqual(ended, true);
+
+    // 验证 makeDown.destroy() 在已发送响应头且传输层仍可写时优先干净 res.end() 而非直接硬重置 RST
+    let cleanEnded = false;
+    let hardDestroyed = false;
+    const mockGraceRes = {
+      destroyed: false,
+      writableEnded: false,
+      headersSent: true,
+      socket: { destroyed: false, writable: true, destroy() { hardDestroyed = true; } },
+      on() {},
+      once(ev, fn) { if (ev === 'finish') this._onFinish = fn; },
+      end() {
+        cleanEnded = true;
+        this.writableEnded = true;
+        if (this._onFinish) this._onFinish();
+      },
+      destroy() { hardDestroyed = true; },
+    };
+    makeDown(mockGraceRes).destroy();
+    assert.strictEqual(cleanEnded, true);
+    assert.strictEqual(hardDestroyed, false);
+
+    // 验证 Channel.endUplink() 对 stream 模式半关闭连接挂载 30s 保护定时器并在销毁时精确清理
+    let remoteEnded = false;
+    const halfCh = new Channel({ write: () => true, end: () => {}, destroy: () => {} }, 'unit-half-close', '');
+    halfCh.state = 'stream';
+    halfCh.remote = { destroyed: false, end() { remoteEnded = true; }, destroy() { this.destroyed = true; } };
+    halfCh.endUplink();
+    assert.strictEqual(remoteEnded, true);
+    assert.ok(halfCh.uplinkGraceTimer !== null);
+    halfCh.destroy(false);
+    assert.strictEqual(halfCh.dead, true);
+
+    // 验证 LOG 环境变量解析（debug / error / 非法值回退 info）
+    const checkLogCfg = (val) => {
+      const out = require('child_process').execFileSync(
+        process.execPath,
+        ['-e', "process.stdout.write(require('./src/config').CFG.logLevel)"],
+        { cwd: path.resolve(__dirname, '..'), env: { ...process.env, LOG: val } }
+      );
+      return out.toString('utf8');
+    };
+    assert.strictEqual(checkLogCfg('debug'), 'debug');
+    assert.strictEqual(checkLogCfg('ERROR'), 'error');
+    assert.strictEqual(checkLogCfg('verbose'), 'info');
   });
 
   const big = crypto.randomBytes(300 * 1024);
@@ -1439,6 +1484,38 @@ setInterval(() => {}, 10000);
     CFG.listen = 'invalid-host';
     assert.ok(checkConfig().some((m) => m.includes('LISTEN')));
     CFG.listen = prevListen;
+  });
+
+  await run('soak: concurrent mixed h1/h2c burst & memory/FD convergence', async () => {
+    const waves = 2;
+    const perWave = 12;
+    for (let w = 0; w < waves; w++) {
+      const tasks = [];
+      for (let i = 0; i < perWave; i++) {
+        const useH2 = (i % 2) === 0;
+        const msg = crypto.randomBytes(8 * 1024);
+        tasks.push(streamOne(useH2, frameHeader(1, '127.0.0.1', TP), msg, msg.length).then((d) => assert.ok(d.equals(msg))));
+        tasks.push(httpReq('/api/v1/telemetry/soak01/' + (w * perWave + i), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: Buffer.from(JSON.stringify({ t: Date.now(), g: 'tetris', e: 'drop' })),
+        }).then((r) => assert.strictEqual(r.status, 200)));
+      }
+      await Promise.all(tasks);
+    }
+    let snap = null;
+    for (let wait = 0; wait < 25; wait++) {
+      await new Promise((r) => setTimeout(r, 80));
+      const afterSoak = await httpReq(`/api/v1/metrics/${UUID}`);
+      assert.strictEqual(afterSoak.status, 200);
+      snap = JSON.parse(afterSoak.body.toString('utf8'));
+      if (snap.activeChannels === 0 && snap.bufferReservedBytes === 0) break;
+    }
+    assert.strictEqual(snap.activeChannels, 0);
+    assert.strictEqual(snap.bufferReservedBytes, 0);
+    assert.strictEqual(snap.selfCheck.ok, true);
+    assert.ok(snap.eventLoopLagMs < 200);
+    assert.strictEqual(getTotalReserved(), 0);
   });
 
   await run('graceful SIGTERM & score flush on exit', async () => {
