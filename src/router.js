@@ -848,7 +848,6 @@ async function handleRequest(req, res) {
         const proxyBlocks = [];
         const proxyNames = [];
         const tlsSnippet = stageToken('yamlItemTls').replace('__HOST__', JSON.stringify(host));
-        const conservativeTlsSnippet = tlsSnippet.replace('      - h2\n', '');
         const extraSnippet = stageToken('yamlExtraBlock');
         const conservativeExtraSnippet = extraSnippet.replace('"8-16"', '"2-4"').replace('interval: 10', 'interval: 30');
 
@@ -864,7 +863,7 @@ async function handleRequest(req, res) {
             '    udp: true',
             `    tls: ${useTls}`,
           ];
-          if (useTls) block.push(isConservative ? conservativeTlsSnippet : tlsSnippet);
+          if (useTls) block.push(tlsSnippet);
           block.push(
             `    network: ${transportType}`,
             `    ${transportType}-opts:`,
@@ -902,7 +901,7 @@ async function handleRequest(req, res) {
         });
         if (useTls) {
           q.set('sni', host);
-          q.set('alpn', isConservative ? 'http/1.1' : 'h2,http/1.1');
+          q.set('alpn', 'h2,http/1.1');
           q.set('fp', 'chrome');
         }
         const tag = encodeURIComponent(suffix ? `${baseName}-${suffix}` : baseName);
