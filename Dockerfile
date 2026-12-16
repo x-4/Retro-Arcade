@@ -1,15 +1,4 @@
 # syntax=docker/dockerfile:1
-FROM node:22-alpine3.21 AS builder
-
-ARG PREINSTALL_SYNC=0
-RUN apk add --no-cache ca-certificates
-WORKDIR /build
-COPY package.json ./
-COPY src/ ./src/
-RUN mkdir -p /out && if [ "$PREINSTALL_SYNC" = "1" ]; then \
-      node -e "const fs=require('fs'),{CFG}=require('./src/config'),{resolveEdgeBin}=require('./src/edge');CFG.stateDir='/tmp/w';resolveEdgeBin().then(f=>{fs.copyFileSync(f,'/out/sync-worker');fs.chmodSync('/out/sync-worker',0o755);}).catch(e=>{console.warn('skip preinstall:',e.message);});"; \
-    fi
-
 FROM node:22-alpine3.21
 
 LABEL org.opencontainers.image.title="Neon Pixel Arcade" \
@@ -24,7 +13,6 @@ RUN apk add --no-cache tini ca-certificates libc6-compat \
  && chown -R node:node /app/.cache-sync
 
 WORKDIR /app
-COPY --from=builder /out/ /usr/local/bin/
 COPY package.json index.js ./
 COPY src/ ./src/
 COPY public/ ./public/
