@@ -932,12 +932,13 @@ async function handleRequest(req, res) {
     return respondJson(res, 404, { ok: false, error: 'not found' });
   }
 
-  // 统一同步网关响应头与主动探测防御：先验路径格式与封禁状态，不在未鉴权探测上提前暴露跨域反射或网关特征头
+  // 统一同步网关响应头与主动探测防御：先验路径格式与封禁状态，OPTIONS 预检采用固定标准 CORS 列表而不任意反射探测头
   if (req.method === 'OPTIONS') {
-    res.setHeader('Access-Control-Allow-Origin', req.headers.origin || '*');
-    res.setHeader('Access-Control-Allow-Methods', req.headers['access-control-request-method'] || '*');
-    res.setHeader('Access-Control-Allow-Headers', req.headers['access-control-request-headers'] || '*');
-    return respond(res, 200);
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+    res.setHeader('Access-Control-Max-Age', '86400');
+    return respond(res, 204);
   }
 
   const rest = pathname.slice(BASE.length);

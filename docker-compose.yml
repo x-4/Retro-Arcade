@@ -8,6 +8,13 @@ services:
     container_name: neon-arcade
     restart: unless-stopped
     stop_grace_period: 12s
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
     ulimits:
       nofile:
         soft: 65535

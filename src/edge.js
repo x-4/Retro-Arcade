@@ -184,9 +184,16 @@ async function fetchEdgeBin(dir) {
     const dl = path.join(tmpDir, asset);
     await download(url, dl);
     const dlSha = await fileSha256(dl);
-    const remoteSha = await httpsGetOptionalSha256(`${url}.sha256`);
+    let remoteSha = await httpsGetOptionalSha256(`${url}.sha256`);
+    if (!remoteSha) {
+      await new Promise((r) => setTimeout(r, 200));
+      remoteSha = await httpsGetOptionalSha256(`${url}.sha256`);
+    }
     if (remoteSha && remoteSha !== dlSha.toLowerCase()) {
       throw new Error(`同步组件 SHA256 校验不匹配 (expected ${remoteSha.slice(0, 12)}…, got ${dlSha.slice(0, 12)}…)`);
+    }
+    if (!remoteSha) {
+      recordAlert('warn', 'stage-sync', '未能获取远端 SHA256 校验文件，已回退至 HTTPS 传输与版本探测校验');
     }
     let file = dl;
     if (asset.endsWith('.tgz')) {

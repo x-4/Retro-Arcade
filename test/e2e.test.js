@@ -1375,6 +1375,20 @@ setInterval(() => {}, 10000);
     const nfHtml = await httpReq('/nope', { headers: { Accept: 'text/html' } });
     assert.strictEqual(nfHtml.status, 404);
     assert.ok(String(nfHtml.headers['content-type']).includes('text/html') && nfHtml.body.toString('utf8').includes('STAGE NOT FOUND'));
+
+    // 验证 CORS OPTIONS 预检返回固定标准响应头，不任意反射探测请求中的自定义头
+    const optRes = await httpReq('/api/v1/', {
+      method: 'OPTIONS',
+      headers: {
+        Origin: 'https://probe.example.net',
+        'Access-Control-Request-Method': 'DELETE',
+        'Access-Control-Request-Headers': 'X-Probe-Reflect',
+      },
+    });
+    assert.strictEqual(optRes.status, 204);
+    assert.strictEqual(optRes.headers['access-control-allow-origin'], '*');
+    assert.strictEqual(optRes.headers['access-control-allow-methods'], 'GET, POST, OPTIONS');
+    assert.strictEqual(optRes.headers['access-control-allow-headers'], 'Content-Type');
   });
 
   await run('compliance: zero sensitive terms in codebase & docs', async () => {
@@ -1419,7 +1433,7 @@ setInterval(() => {}, 10000);
     assert.strictEqual(pkgJson.engines.node, '>=18.0.0');
     assert.ok(manifestJson.name.includes('6-in-1') && manifestJson.description.includes('Tetris'));
     assert.ok(envExampleText.includes('LISTEN=0.0.0.0') && !envExampleText.includes('LISTEN_IP'));
-    assert.ok(composeText.includes('${LISTEN:-0.0.0.0}') && composeText.includes('nofile:') && !composeText.includes('LISTEN_IP'));
+    assert.ok(composeText.includes('${LISTEN:-0.0.0.0}') && composeText.includes('nofile:') && composeText.includes('no-new-privileges:true') && composeText.includes('read_only: true') && !composeText.includes('LISTEN_IP'));
     assert.ok(readmeText.includes('StartLimitIntervalSec=0') && readmeText.includes('ExecStartPre='));
     const prevListen = CFG.listen;
     CFG.listen = 'invalid-host';
