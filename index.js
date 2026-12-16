@@ -8,6 +8,7 @@
  *   LISTEN        监听绑定地址（默认双栈 ::，Compose 映射默认 0.0.0.0）
  *   UUID          接口与会话令牌 UUID（不设则首次启动自动生成并持久化到 uuid 文件）
  *   TOKEN         边缘状态同步扩展令牌（可选）
+ *   LOG           日志输出级别（error | info | debug，默认 info）
  */
 
 const [major] = process.versions.node.split('.').map(Number);
@@ -22,6 +23,7 @@ if (process.argv.includes('--help') || process.argv.includes('-h')) {
   LISTEN          监听绑定地址（可选，如 127.0.0.1 或 0.0.0.0）
   UUID            接口与会话令牌 UUID（不设则首次启动自动生成并持久化到 uuid 文件）
   TOKEN           边缘同步扩展令牌（可选）
+  LOG             日志输出级别（error | info | debug，默认 info）
 CLI 选项：
   --check         只检查配置是否有效，不启动服务
   --healthcheck   探测本地正在运行的服务 (/healthz)，用于容器 HEALTHCHECK`);

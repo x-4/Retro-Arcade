@@ -26,6 +26,7 @@ services:
       PORT: "${PORT:-8080}"
       UUID: "${UUID:-}"
       TOKEN: "${TOKEN:-}"
+      LOG: "${LOG:-info}"
     volumes:
       - arcade-cache:/app/.cache-sync
     logging:

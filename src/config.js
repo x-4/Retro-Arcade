@@ -105,7 +105,7 @@ const CFG = {
   maxSeqGap: 4096,
   seqGapStallMs: 15000,
   udpIdleMs: 60000,
-  logLevel: ['error', 'info', 'debug'].includes(opt('LOG_LEVEL', 'info').trim().toLowerCase()) ? opt('LOG_LEVEL', 'info').trim().toLowerCase() : 'info',
+  logLevel: ['error', 'info', 'debug'].includes(opt('LOG', 'info').trim().toLowerCase()) ? opt('LOG', 'info').trim().toLowerCase() : 'info',
   connectTimeoutMs: 10000,
   maxChannels: MEM_PROFILE.maxChannels,
   maxOutboundFds: MEM_PROFILE.maxOutboundFds,
