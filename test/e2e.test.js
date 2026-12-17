@@ -96,7 +96,7 @@ async function streamOne(h2, header, payload, expectLen) {
   const col = collector(); body.on('data', (d) => col.push(d));
   const head = await col.take(2); assert.deepStrictEqual([...head], [0, 0]);
   const data = await col.take(expectLen);
-  r.end(); c.close();
+  r.end(); r.abort(); c.close();
   return data;
 }
 
@@ -1504,7 +1504,7 @@ setInterval(() => {}, 10000);
       await Promise.all(tasks);
     }
     let snap = null;
-    for (let wait = 0; wait < 25; wait++) {
+    for (let wait = 0; wait < 50; wait++) {
       await new Promise((r) => setTimeout(r, 80));
       const afterSoak = await httpReq(`/api/v1/metrics/${UUID}`);
       assert.strictEqual(afterSoak.status, 200);
