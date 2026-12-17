@@ -123,7 +123,7 @@ const CFG = {
   banTimeMs: 600 * 1000,
   shutdownGraceMs: 5000,
   statsIntervalMs: 600 * 1000,
-  selfCheckIntervalMs: 20 * 1000,
+  selfCheckIntervalMs: 30 * 1000,
   stateDir: '',
 };
 

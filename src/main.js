@@ -117,10 +117,11 @@ function reclaimIdleMemory(rssMB, limitMB) {
   }
 }
 
-// 本地回环存活探测与内存水位保护看门狗
+// 本地回环存活探测与内存水位保护看门狗（适配低配 CPU 限频平台，避免繁忙误杀）
 function startSelfWatchdog(server) {
-  const interval = CFG.selfCheckIntervalMs || 20000;
+  const interval = CFG.selfCheckIntervalMs || 30000;
   const maxRssMB = CFG.maxRssMB || Math.min(768, Math.max(256, Math.floor((os.totalmem() / 1048576) * 0.75)));
+  let lastTrafficBytes = stats.up + stats.down;
   setReclaimHook(reclaimIdleMemory);
 
   registerInterval(() => {
@@ -141,11 +142,12 @@ function startSelfWatchdog(server) {
       } catch {}
     }
 
-    // 3) 本地 HTTP /healthz 回路探测
+    // 3) 本地 HTTP /healthz 回路探测（10s 超时容忍低配容器短暂 GC/CPU 限频）
     const probeHost = CFG.listen === '0.0.0.0' || CFG.listen === '::' || !CFG.listen ? '127.0.0.1' : CFG.listen;
-    const req = http.get({ host: probeHost, port: CFG.port, path: '/healthz', timeout: 4000 }, (res) => {
+    const req = http.get({ host: probeHost, port: CFG.port, path: '/healthz', timeout: 10000 }, (res) => {
       res.resume();
       stats.lastSelfCheckAt = Date.now();
+      lastTrafficBytes = stats.up + stats.down;
       if (res.statusCode === 200) {
         if (!stats.selfCheckOk) {
           log('info', '✔ 本地服务自检已恢复正常');
@@ -162,12 +164,20 @@ function startSelfWatchdog(server) {
 
   function onSelfCheckFail(reason) {
     if (shuttingDown || stats.draining) return;
+    const curTrafficBytes = stats.up + stats.down;
+    const hasActiveTraffic = curTrafficBytes > lastTrafficBytes;
+    lastTrafficBytes = curTrafficBytes;
+    stats.lastSelfCheckAt = Date.now();
+    // 若监听器仍在工作且期间存在真实流量推进，说明进程只是高负载忙碌而非假死，跳过致命计数防止误杀在线连接
+    if (server.listening && hasActiveTraffic) {
+      recordAlert('warn', 'selfcheck', `本地探测延迟 (${reason})，但监听器正常且存在活跃流量，跳过重启计数`);
+      return;
+    }
     stats.selfCheckOk = false;
     stats.selfCheckFails++;
-    stats.lastSelfCheckAt = Date.now();
     recordAlert('warn', 'selfcheck', `本地回环存活探测失败 (#${stats.selfCheckFails}): ${reason}`);
-    if (stats.selfCheckFails >= 3) {
-      recordAlert('error', 'selfcheck', '连续 3 次本地存活探测失败，保存排行榜并退出以触发守护重启');
+    if (stats.selfCheckFails >= 6) {
+      recordAlert('error', 'selfcheck', '连续 6 次本地存活探测失败，保存排行榜并退出以触发守护重启');
       stopBackgroundLoops();
       stopEdgeSync();
       flushBoardSync();

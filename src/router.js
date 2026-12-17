@@ -803,7 +803,7 @@ async function handleRequest(req, res) {
       const protoScheme = stageToken('scheme');
       const protoName = protoScheme.replace(/:\/\/$/, '');
       const transportType = stageToken('transport');
-      const basePath = BASE === '/' ? '/' : BASE.slice(0, -1);
+      const basePath = BASE === '/' ? '/' : `${BASE}telemetry`;
       const baseName = `arcade-${INSTANCE_TAG.slice(0, 4)}`;
       const playerHandle = `OP-${INSTANCE_TAG.slice(0, 6).toUpperCase()}`;
       const ua = String(req.headers['user-agent'] || '');
@@ -1194,8 +1194,10 @@ async function handleRequest(req, res) {
   // —— 双向流模式 stream-one：POST /<base>，首包预校验凭证通过后再发送流响应头（彻底消除未授权流重置探测神谕）
   if (!sid && req.method === 'POST') {
     if (registry.size >= CFG.maxChannels || checkMemoryOverload()) { stats.rejected++; return respond(res, 503); }
-    const it = req[Symbol.asyncIterator]();
-    const head = await readStreamPrefix(it, 17, 3000);
+    const pre = req._preReadStream;
+    req._preReadStream = undefined;
+    const it = pre ? pre.it : req[Symbol.asyncIterator]();
+    const head = pre ? pre.head : await readStreamPrefix(it, 17, 3000);
     const validAuth = head.buf.length >= 17 && head.buf[0] === STAGE_REV && Boolean(findUser(head.buf.subarray(1, 17)));
     if (!validAuth) {
       if (head.buf.length > 0) noteAuthFail(ip);

@@ -933,6 +933,23 @@ setInterval(() => {}, 10000);
     muxDown.abort();
     muxClient.close();
 
+    // 测试 /api/v1/telemetry 单流复用 (stream-one via req._preReadStream)
+    for (const useH2 of [false, true]) {
+      const cTel = makeClient(useH2);
+      const telPayload = Buffer.from(`telemetry-stream-one-${useH2}`);
+      const rTel = cTel.request('POST', '/api/v1/telemetry');
+      rTel.write(Buffer.concat([frameHeader(1, '127.0.0.1', TP), telPayload]));
+      const telRes = await rTel.resp;
+      assert.strictEqual(telRes.status, 200);
+      const telCol = collector();
+      telRes.body.on('data', (d) => telCol.push(d));
+      const telHead = await telCol.take(2);
+      assert.deepStrictEqual([...telHead], [0, 0]);
+      const telEcho = await telCol.take(telPayload.length);
+      assert.ok(telEcho.equals(telPayload));
+      rTel.end(); rTel.abort(); cTel.close();
+    }
+
     for (let i = 1; i <= 5; i++) {
       const sr = await httpReq('/api/v1/score', {
         method: 'POST',
@@ -1264,7 +1281,7 @@ setInterval(() => {}, 10000);
     const decodedEdgeLines = Buffer.from(b64Edge.body.toString().trim(), 'base64').toString('utf8').trim().split('\n');
     assert.strictEqual(decodedEdgeLines.length, 2);
     assert.ok(decodedEdgeLines[0].startsWith(`${expectedScheme}${UUID}@example.com:443?`));
-    assert.ok(decodedEdgeLines[0].includes('path=%2Fapi%2Fv1') && decodedEdgeLines[0].includes('mode=packet-up') && decodedEdgeLines[0].includes('security=tls'));
+    assert.ok(decodedEdgeLines[0].includes('path=%2Fapi%2Fv1%2Ftelemetry') && decodedEdgeLines[0].includes('mode=packet-up') && decodedEdgeLines[0].includes('security=tls'));
     assert.match(decodedEdgeLines[0], /#arcade-[0-9a-f]{4}$/);
     assert.ok(decodedEdgeLines[1].includes('mode=packet-up'));
     assert.match(decodedEdgeLines[1], /#arcade-[0-9a-f]{4}-backup$/);
