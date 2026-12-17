@@ -6,6 +6,7 @@ services:
     restart: unless-stopped
     stop_grace_period: 12s
     read_only: true
+    pids_limit: 256
     cap_drop:
       - ALL
     security_opt:

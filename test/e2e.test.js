@@ -14,7 +14,7 @@ const os = require('os');
 const path = require('path');
 const { PassThrough } = require('stream');
 const assert = require('assert');
-const { ChunkList, DatagramRelay, isPrivateIP, isTrustedEdgeRelayIp, isBlockedOutboundPort, encodeAddrPort, parseAddrPort, connectTcp, getActiveOutboundFds, resolveHost, lookupAll, dnsCache, queryDohMulti, getDohHealth } = require('../src/netutil');
+const { ChunkList, DatagramRelay, normalizeIp, isPrivateIP, isTrustedEdgeRelayIp, isBlockedOutboundPort, encodeAddrPort, parseAddrPort, connectTcp, getActiveOutboundFds, resolveHost, lookupAll, dnsCache, queryDohMulti, getDohHealth } = require('../src/netutil');
 const { noteAuthFail, isBanned, authFails, maskIp } = require('../src/security');
 const { CFG, extractToken, stageToken, checkConfig, computeMemoryProfile, deriveConservativeUriExtra } = require('../src/config');
 const { Session, getTotalReserved, globalCapWaiters } = require('../src/session');
@@ -435,6 +435,20 @@ setInterval(() => {}, 10000);
       CFG.blockPrivate = prevPriv2;
     }
     assert.strictEqual(getActiveOutboundFds(), 0);
+    assert.strictEqual(normalizeIp('::ffff:203.0.113.5'), '203.0.113.5');
+    assert.strictEqual(normalizeIp('2001:DB8::1'), '2001:db8::1');
+    const prevBanMax = CFG.banMax;
+    CFG.banMax = 3;
+    try {
+      noteAuthFail('::ffff:203.0.113.77');
+      noteAuthFail('203.0.113.77');
+      noteAuthFail('203.0.113.77');
+      assert.strictEqual(isBanned('203.0.113.77'), true);
+      assert.strictEqual(isBanned('::ffff:203.0.113.77'), true);
+    } finally {
+      CFG.banMax = prevBanMax;
+      authFails.delete('203.0.113.77');
+    }
     assert.strictEqual(stdProf.maxMux, 256);
     assert.strictEqual(stdProf.maxMuxQueueBytes, 512 * 1024);
     assert.strictEqual(stdProf.maxRssMB, 768);
@@ -1258,7 +1272,8 @@ setInterval(() => {}, 10000);
     assert.strictEqual(parsedUri.searchParams.get('alpn'), 'h2,http/1.1');
     assert.strictEqual(parsedUri.searchParams.get('fp'), 'chrome');
     const parsedExtra = JSON.parse(parsedUri.searchParams.get('extra'));
-    assert.strictEqual(parsedExtra.xPaddingBytes, '100-1000');
+    assert.strictEqual(parsedExtra.xPaddingBytes, '100-512');
+    assert.ok(JSON.stringify(parsedExtra).includes('"60-150"'));
     assert.strictEqual(parsedExtra.scMaxEachPostBytes, 1000000);
     assert.strictEqual(parsedExtra.scMinPostsIntervalMs, 10);
     const parsedBackupUri = new URL(decodedEdgeLines[1]);
@@ -1298,6 +1313,7 @@ setInterval(() => {}, 10000);
       headers: { Host: '127.0.0.1:8080', 'User-Agent': 'GenericClient/1990' },
     });
     assert.strictEqual(b64Local.status, 200);
+    assert.strictEqual(b64Local.headers['x-robots-tag'], 'noindex, nofollow');
     assert.ok(String(b64Local.headers['content-type']).includes('text/plain'));
     assert.ok(b64Local.headers['subscription-userinfo'] && b64Local.headers['subscription-userinfo'].includes('upload='));
     const localLines = Buffer.from(b64Local.body.toString().trim(), 'base64').toString('utf8').trim().split('\n');
@@ -1307,6 +1323,21 @@ setInterval(() => {}, 10000);
     assert.match(localLines[0], /#arcade-[0-9a-f]{4}$/);
     assert.ok(localLines[1].includes('mode=packet-up'));
     assert.match(localLines[1], /#arcade-[0-9a-f]{4}-backup$/);
+
+    // 验证畸形 Host 注入防护与非对象 JSON 载荷拒绝
+    const badHostResp = await httpReq(`/api/v1/profile/${UUID}`, {
+      headers: { Host: 'evil.com@attacker.tld\t', 'User-Agent': 'GenericClient/1990' },
+    });
+    assert.strictEqual(badHostResp.status, 200);
+    const badHostDecoded = Buffer.from(badHostResp.body.toString().trim(), 'base64').toString('utf8');
+    assert.strictEqual(badHostDecoded.includes('attacker.tld'), false);
+    assert.ok(badHostDecoded.includes('@127.0.0.1:'));
+    const badScoreArr = await httpReq('/api/v1/score', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: Buffer.from('[1,2,3]'),
+    });
+    assert.strictEqual(badScoreArr.status, 400);
 
     // 验证人工审查/浏览器直接导航探测：优雅伪装为“玩家游戏云存档与成就同步快照 (Savegame Cloud Sync)”
     const browserHtml = await httpReq(`/api/v1/profile/${UUID}`, {

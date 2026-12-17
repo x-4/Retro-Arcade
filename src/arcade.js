@@ -405,6 +405,15 @@ function getPulseBuffer() {
 }
 
 const telemetryRates = new Map();
+registerInterval(() => {
+  const cutoff = Date.now() - 10000;
+  for (const [k, r] of submitRates) {
+    if (r.t <= cutoff) submitRates.delete(k);
+  }
+  for (const [k, r] of telemetryRates) {
+    if (r.t <= cutoff) telemetryRates.delete(k);
+  }
+}, 60000);
 function recordTelemetry(rawOrBytes, ip) {
   const bytes = Buffer.isBuffer(rawOrBytes) ? rawOrBytes.length : Number(rawOrBytes) || 0;
   if (bytes <= 0) return;
@@ -423,9 +432,9 @@ function recordTelemetry(rawOrBytes, ip) {
   if (Buffer.isBuffer(rawOrBytes) && rawOrBytes.length <= 512) {
     try {
       const obj = JSON.parse(rawOrBytes.toString('utf8'));
-      if (obj && obj.g && obj.d) {
+      if (obj && typeof obj === 'object' && !Array.isArray(obj) && typeof obj.g === 'string' && obj.d && typeof obj.d === 'object') {
         ghostFrames.push({
-          g: String(obj.g).slice(0, 12),
+          g: obj.g.slice(0, 12),
           x: Number(obj.d.x) || 0,
           y: Number(obj.d.y) || 365,
           s: Number(obj.d.sector || obj.d.w) || 1,

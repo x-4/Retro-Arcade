@@ -113,6 +113,13 @@ class ChunkList {
   }
 }
 
+function normalizeIp(ip) {
+  const s = String(ip || '').trim().replace(/^::ffff:/i, '');
+  const fam = net.isIP(s);
+  if (!fam) return '';
+  return fam === 6 ? s.toLowerCase() : s;
+}
+
 function isPrivateIPv4Parts(a, b, c, d) {
   return a === 0 || a === 10 || a === 127 || a >= 224 ||
     (a === 169 && b === 254) ||
@@ -830,6 +837,7 @@ const packEndpointMeta = encodeAddrPort;
 module.exports = {
   ChunkList,
   DatagramRelay,
+  normalizeIp,
   isPrivateIP,
   isTrustedEdgeRelayIp,
   isBlockedOutboundPort,

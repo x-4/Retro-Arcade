@@ -10,7 +10,7 @@ const { CFG, BASE, USERS, INSTANCE_TAG, EDGE, stageToken, deriveConservativeUriE
 const { log } = require('./log');
 const { stats, registerInterval, checkMemoryOverload } = require('./stats');
 const { isBanned, noteAuthFail, safeEq, maskIp } = require('./security');
-const { isPrivateIP, isTrustedEdgeRelayIp } = require('./netutil');
+const { isPrivateIP, isTrustedEdgeRelayIp, normalizeIp } = require('./netutil');
 const { Channel, registry, findUser, STAGE_REV } = require('./channel');
 const { closedSessions, rejectedSessions, rejectSession, sessions, upsertSession } = require('./session');
 const { snapshot, prometheusMetrics, renderAdminHtml } = require('./monitor');
@@ -67,6 +67,7 @@ function applyBrowserSecurityHeaders(res) {
   res.setHeader('X-Frame-Options', 'DENY');
   res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=(), payment=(), usb=(), interest-cohort=()');
   res.setHeader('Cross-Origin-Opener-Policy', 'same-origin');
+  res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
 }
 
 async function serveStatic(req, res, pathname) {
@@ -417,6 +418,7 @@ function sendProfileHeaders(res, contentType) {
   const expireTs = Math.floor(Date.now() / 1000) + 365 * 86400;
   const userinfo = `upload=${stats.up}; download=${stats.down}; total=${totalAllowance}; expire=${expireTs}`;
   res.setHeader('Cache-Control', 'no-store');
+  res.setHeader('X-Robots-Tag', 'noindex, nofollow');
   res.setHeader('profile-update-interval', '24');
   res.setHeader('subscription-userinfo', userinfo);
   res.setHeader('Content-Type', contentType);
@@ -485,7 +487,7 @@ async function readRestFromIterator(it, prefixBuf, limit, timeoutMs = CFG.bodyTi
 let paddingRing = crypto.randomBytes(1536).toString('base64url');
 registerInterval(() => { paddingRing = crypto.randomBytes(1536).toString('base64url'); }, 300000);
 function paddingValue() {
-  const len = 100 + Math.floor(Math.random() * 800);
+  const len = 100 + Math.floor(Math.random() * 412);
   const off = Math.floor(Math.random() * Math.max(1, paddingRing.length - len));
   return paddingRing.slice(off, off + len);
 }
@@ -498,12 +500,12 @@ function isLocalUpstream(req) {
 }
 
 function clientIp(req) {
-  const direct = String((req.socket && req.socket.remoteAddress) || '').replace(/^::ffff:/, '');
+  const direct = normalizeIp((req.socket && req.socket.remoteAddress) || '');
   if (isPrivateIP(direct)) {
-    const cf = String(req.headers[CF_IP_HEADER] || '').trim();
+    const cf = normalizeIp(req.headers[CF_IP_HEADER] || '');
     const cfRay = String(req.headers[CF_RAY_HEADER] || '').trim();
     const xff = String(req.headers['x-forwarded-for'] || '');
-    const parts = xff ? xff.split(',').map((p) => p.trim()).filter((p) => net.isIP(p)) : [];
+    const parts = xff ? xff.split(',').map((p) => normalizeIp(p)).filter(Boolean) : [];
     const pubParts = parts.filter((p) => !isPrivateIP(p));
     const isLoopback = direct === '127.0.0.1' || direct === '::1';
     const lastPubHop = pubParts.length > 0 ? pubParts[pubParts.length - 1] : '';
@@ -511,11 +513,11 @@ function clientIp(req) {
     // 彻底封堵自建 Web 网关或非边缘 PaaS 下伪造 CF-Connecting-IP 绕过封禁及恶意封锁正常用户 IP
     const trustEdgeHeader = (EDGE.enabled && isLoopback && (pubParts.length === 0 || pubParts.includes(cf) || isTrustedEdgeRelayIp(lastPubHop))) ||
       (CF_RAY_RE.test(cfRay) && lastPubHop && isTrustedEdgeRelayIp(lastPubHop) && pubParts.includes(cf));
-    if (trustEdgeHeader && net.isIP(cf)) return cf;
+    if (trustEdgeHeader && cf) return cf;
     if (pubParts.length > 0) return lastPubHop;
     if (parts.length > 0) return parts[parts.length - 1];
-    const real = String(req.headers['x-real-ip'] || '').trim();
-    if (net.isIP(real)) return real;
+    const real = normalizeIp(req.headers['x-real-ip'] || '');
+    if (real) return real;
   }
   return direct;
 }
@@ -552,7 +554,7 @@ async function handleArcadeApi(req, res, pathname, query) {
       const oldest = sseClients.values().next().value;
       if (oldest) { sseClients.delete(oldest); try { oldest.end(); } catch {} }
     }
-    res.setHeader('Access-Control-Allow-Origin', req.headers.origin || '*');
+    res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('X-Accel-Buffering', 'no');
     res.setHeader('Cache-Control', 'no-store');
     res.setHeader('Content-Type', 'text/event-stream');
@@ -597,7 +599,7 @@ async function handleArcadeApi(req, res, pathname, query) {
           return true;
         }
         const raw = head.done ? head.buf : await readRestFromIterator(it, head.buf, 4096);
-        res.setHeader('Access-Control-Allow-Origin', req.headers.origin || '*');
+        res.setHeader('Access-Control-Allow-Origin', '*');
         recordTelemetry(raw, clientIp(req));
         res.setHeader('Cache-Control', 'no-store');
         respond(res, 200);
@@ -614,7 +616,8 @@ async function handleArcadeApi(req, res, pathname, query) {
     const raw = await readBody(req, 4096);
     let body;
     try { body = JSON.parse(raw.toString('utf8')); } catch { respond(res, 400); return true; }
-    const out = recordScore(body && body.game, body && body.name, body && body.score, clientIp(req));
+    if (!body || typeof body !== 'object' || Array.isArray(body)) { respond(res, 400); return true; }
+    const out = recordScore(body.game, body.name, body.score, clientIp(req));
     res.setHeader('Content-Type', 'application/json; charset=utf-8');
     res.setHeader('Cache-Control', 'no-store');
     res.statusCode = out.ok ? 200 : (out.status || 400);
@@ -654,6 +657,7 @@ async function handleArcadeApi(req, res, pathname, query) {
     const raw = await readBody(req, 65536);
     let body;
     try { body = JSON.parse(raw.toString('utf8')); } catch { respond(res, 400); return true; }
+    if (!body || typeof body !== 'object' || Array.isArray(body)) { respond(res, 400); return true; }
     const out = recordReplay(body, clientIp(req));
     res.setHeader('Content-Type', 'application/json; charset=utf-8');
     res.setHeader('Cache-Control', 'no-store');
@@ -719,6 +723,7 @@ async function handleRequest(req, res) {
     const statUser = matchUserPath(pathname, '/api/v1/metrics/');
     if (!statUser) { noteAuthFail(ip); return respondJson(res, 404, { ok: false, error: 'not found' }); }
     res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('X-Robots-Tag', 'noindex, nofollow');
     res.setHeader('Referrer-Policy', 'no-referrer');
     res.setHeader('X-Content-Type-Options', 'nosniff');
     if (/(^|&)format=prometheus(&|$)/.test(query) || /\btext\/plain\b/.test(String(req.headers.accept || ''))) {
@@ -747,6 +752,7 @@ async function handleRequest(req, res) {
     if (!adminUser) { noteAuthFail(ip); return respondJson(res, 404, { ok: false, error: 'not found' }); }
     const nonce = crypto.randomBytes(16).toString('base64');
     res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('X-Robots-Tag', 'noindex, nofollow');
     applyBrowserSecurityHeaders(res);
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
     res.setHeader('Content-Security-Policy', `default-src 'self'; script-src 'nonce-${nonce}'; style-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; object-src 'none';`);
@@ -763,7 +769,8 @@ async function handleRequest(req, res) {
     res.setHeader('Referrer-Policy', 'no-referrer');
     res.setHeader('X-Content-Type-Options', 'nosniff');
     {
-      const rawHost = String(req.headers['x-forwarded-host'] || req.headers[':authority'] || req.headers.host || '127.0.0.1').split(',')[0].trim();
+      const localGateway = isLocalUpstream(req);
+      const rawHost = String((localGateway && req.headers['x-forwarded-host']) || req.headers[':authority'] || req.headers.host || '127.0.0.1').split(',')[0].trim();
       let host = rawHost;
       let explicitPort = 0;
       if (rawHost.startsWith('[')) {
@@ -779,11 +786,13 @@ async function handleRequest(req, res) {
           explicitPort = parseInt(rawHost.slice(colonIdx + 1), 10) || 0;
         }
       }
+      if (!net.isIP(host) && !/^[a-zA-Z0-9._-]{1,253}$/.test(host)) host = '127.0.0.1';
+      if (explicitPort < 0 || explicitPort > 65535) explicitPort = 0;
       const isLocalHost = host === 'localhost' || isPrivateIP(host);
       const hasEdgeHeader = Boolean(req.headers[CF_RAY_HEADER] || req.headers[CF_IP_HEADER]);
-      const hasGatewayHeader = Boolean(req.headers['x-forwarded-proto'] || req.headers['x-forwarded-for'] || req.headers['x-real-ip']);
+      const hasGatewayHeader = localGateway && Boolean(req.headers['x-forwarded-proto'] || req.headers['x-forwarded-for'] || req.headers['x-real-ip']);
       const isEdge = hasEdgeHeader || (EDGE.enabled && !isLocalHost);
-      const forwardedHttps = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase() === 'https';
+      const forwardedHttps = localGateway && String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase() === 'https';
       const useTls = isEdge || forwardedHttps || explicitPort === 443 || (!isLocalHost && explicitPort === 0);
       const port = explicitPort || (useTls ? 443 : CFG.port);
       // 处于跨区同步边缘或 PaaS 上游缓冲网关后方时默认锁定 packet-up（备选采用低并发稳健档），同时支持自建无缓冲 h2c 网关通过 ?mode=auto 显式导出全双工档位
@@ -1133,7 +1142,10 @@ async function handleRequest(req, res) {
       if (cur > 0) unauthGetByIp.set(trackIp, cur);
       else unauthGetByIp.delete(trackIp);
     };
-    if (trackIp) unauthGetByIp.set(trackIp, (unauthGetByIp.get(trackIp) || 0) + 1);
+    if (trackIp) {
+      unauthGetByIp.set(trackIp, (unauthGetByIp.get(trackIp) || 0) + 1);
+      if (unauthGetByIp.size > 20000) unauthGetByIp.delete(unauthGetByIp.keys().next().value);
+    }
     let clientGone = false;
     onGone(req, res, () => {
       clientGone = true;
