@@ -142,9 +142,16 @@ function startSelfWatchdog(server) {
       } catch {}
     }
 
-    // 3) 本地 HTTP /healthz 回路探测（10s 超时容忍低配容器短暂 GC/CPU 限频）
+    // 3) 本地 HTTP /healthz 回路探测（10s 超时容忍低配容器短暂 GC/CPU 限频；probeDone 去重避免 timeout -> destroy -> error 双重计数）
     const probeHost = CFG.listen === '0.0.0.0' || CFG.listen === '::' || !CFG.listen ? '127.0.0.1' : CFG.listen;
+    let probeDone = false;
+    const failOnce = (reason) => {
+      if (probeDone) return;
+      probeDone = true;
+      onSelfCheckFail(reason);
+    };
     const req = http.get({ host: probeHost, port: CFG.port, path: '/healthz', timeout: 10000 }, (res) => {
+      probeDone = true;
       res.resume();
       stats.lastSelfCheckAt = Date.now();
       lastTrafficBytes = stats.up + stats.down;
@@ -158,8 +165,8 @@ function startSelfWatchdog(server) {
         onSelfCheckFail(`unexpected status ${res.statusCode}`);
       }
     });
-    req.on('timeout', () => { req.destroy(); onSelfCheckFail('loopback probe timeout'); });
-    req.on('error', (e) => onSelfCheckFail(e.message));
+    req.on('timeout', () => { req.destroy(); failOnce('loopback probe timeout'); });
+    req.on('error', (e) => failOnce(e.message));
   }, interval);
 
   function onSelfCheckFail(reason) {

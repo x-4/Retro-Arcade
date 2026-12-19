@@ -281,7 +281,7 @@ server {
 | `PORT` | `8080` | HTTP/1.1 + h2c 统一服务监听端口（同步支持 `PORT_FILE`） |
 | `UUID` | *(自动生成)* | 运维控制台与联机档案授权凭证；支持英文逗号分隔配置多个有效 UUID（同步支持 `UUID_FILE`） |
 | `TOKEN` | *(空)* | 跨区状态同步扩展令牌（可选，兼容完整安装命令粘贴提取；同步支持 `TOKEN_FILE`） |
-| `LISTEN` | `0.0.0.0` | 监听绑定地址（裸机运行控制进程绑定 IP；Compose 默认桥接模式下控制宿主机映射绑定 IP，若使用 `network_mode: host` 需在 `environment` 中显式透传 `LISTEN`；同步支持 `LISTEN_FILE`） |
+| `LISTEN` | `::` | 监听绑定地址（裸机默认 IPv4+IPv6 双栈 `::`；Compose 默认桥接模式下宿主机映射默认 `0.0.0.0`，若使用 `network_mode: host` 需在 `environment` 中显式透传 `LISTEN`；同步支持 `LISTEN_FILE`） |
 | `LOG` | `info` | 日志输出级别（可选 `error`、`info`、`debug`，默认 `info`；同步支持 `LOG_FILE`） |
 
 ### CLI 命令行选项

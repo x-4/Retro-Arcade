@@ -495,7 +495,7 @@ function paddingValue() {
 const CF_RAY_RE = /^[0-9a-f]{16}-[a-z]{3}$/i;
 
 function isLocalUpstream(req) {
-  const direct = String((req && req.socket && req.socket.remoteAddress) || '').replace(/^::ffff:/, '');
+  const direct = normalizeIp((req && req.socket && req.socket.remoteAddress) || '');
   return isPrivateIP(direct);
 }
 
